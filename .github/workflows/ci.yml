@@ -18,15 +18,16 @@ jobs:
         image: mysql:8.0
         env:
           MYSQL_ROOT_PASSWORD: ci-mysql-root-pass
+          MYSQL_DATABASE: clinica_ikigai_db
+          # Container em UTC de propósito: prova que a aplicação não depende do fuso do MySQL (cloud/Docker).
+          TZ: UTC
         ports:
           - 3306:3306
-        # Servidor em UTC de propósito: prova que a aplicação não depende do fuso do MySQL (cloud/Docker).
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-mysql-root-pass"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-mysql-root-pass"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
-          --default-time-zone=+00:00
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -71,17 +72,19 @@ jobs:
         image: mysql:8.0
         env:
           MYSQL_ROOT_PASSWORD: ci-mysql-root-pass
+          MYSQL_DATABASE: clinica_ikigai_db
+          TZ: UTC
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-mysql-root-pass"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-mysql-root-pass"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=20
-          --default-time-zone=+00:00
     env:
       DB_HOST: 127.0.0.1
       DB_PORT: '3306'
+      DB_NAME: clinica_ikigai_db
       DB_USER: root
       DB_PASS: ci-mysql-root-pass
       SESSION_SECRET: ci-sessao-descartavel-com-mais-de-32-bytes-0123456789
@@ -104,8 +107,26 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Migrar banco e provisionar ADMIN de teste
+      - name: Aplicar schema, migrar banco e provisionar ADMIN de teste
         run: |
+          node --input-type=module -e "
+            import fs from 'node:fs/promises';
+            import mysql from 'mysql2/promise';
+            import { executarScriptSql } from './backend/dist/utils/executarScriptSql.js';
+            const c = await mysql.createConnection({
+              host: process.env.DB_HOST,
+              port: Number(process.env.DB_PORT),
+              user: process.env.DB_USER,
+              password: process.env.DB_PASS,
+              multipleStatements: true
+            });
+            try {
+              const sql = await fs.readFile('database/schema.sql', 'utf8');
+              await executarScriptSql(c, sql);
+            } finally {
+              await c.end();
+            }
+          "
           npm run db:migrate
           npm run admin:provisionar
         env:
@@ -125,6 +146,7 @@ jobs:
         env:
           HOST: 127.0.0.1
           PORT: '3000'
+          RATE_LIMIT_MAX: '500'
           EMAIL_PROVEDOR: memoria
           WHATSAPP_DB_MODE: mysql
 
@@ -144,4 +166,3 @@ jobs:
             test-results/
             server.log
           retention-days: 7
-
