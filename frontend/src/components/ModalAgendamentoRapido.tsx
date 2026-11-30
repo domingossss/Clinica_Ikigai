@@ -535,7 +535,7 @@ function FormularioAgendamento({
           {/* SEÇÃO 1: PACIENTE */}
           {iniciouAgendamento && <div className="bg-gray-50 p-4 rounded-xl border border-gray-200">
             <div className="flex items-center justify-between mb-3">
-              <label className="text-xs font-bold text-gray-700 uppercase tracking-wider">
+              <label htmlFor="agendamento-paciente-busca" className="text-xs font-bold text-gray-700 uppercase tracking-wider">
                 Paciente <span className="text-red-500">*</span>
               </label>
 
@@ -611,6 +611,7 @@ function FormularioAgendamento({
               <div ref={buscaPacienteRef} className="relative">
                 <div className="relative">
                   <input
+                    id="agendamento-paciente-busca"
                     type="text"
                     aria-label="Buscar paciente"
                     placeholder={excepcional ? 'Buscar paciente por nome' : 'Digite nome ou telefone para buscar...'}
@@ -620,7 +621,7 @@ function FormularioAgendamento({
                       setTermoBusca(e.target.value);
                       setMostrarDropdownBusca(true);
                     }}
-                    onFocus={() => setMostrarDropdownBusca(true)}
+                    onFocus={() => { if (termoPesquisado.length >= 2) setMostrarDropdownBusca(true); }}
                     className="w-full pl-9 pr-3 py-2 bg-white border border-gray-300 rounded-lg text-xs focus:ring-2 focus:ring-blue-500 focus:outline-none transition-all shadow-xs"
                   />
                   <svg className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">

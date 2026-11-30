@@ -26,3 +26,7 @@ backend/.whatsapp-session/
 backend/whatsapp-session/
 backend/auth_info_baileys/
 docs/
+
+# Playwright
+playwright-report/
+test-results/

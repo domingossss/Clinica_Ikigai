@@ -197,6 +197,8 @@ export default function PainelWhatsApp({
   useClinicUpdates(carregar, ['comunicacoes', 'agendamentos']);
 
   const resolvendoRef = useRef<number | null>(null);
+  const confirmandoRef = useRef<number | null>(null);
+  const processandoFilaRef = useRef(false);
   async function resolverTransbordo(idSessao: number) {
     if (resolvendoRef.current !== null) return;
     resolvendoRef.current = idSessao;
@@ -248,6 +250,8 @@ export default function PainelWhatsApp({
   }
 
   async function confirmarAgendamento(idAgendamento: number, pacienteNome?: string | null) {
+    if (confirmandoRef.current !== null) return;
+    confirmandoRef.current = idAgendamento;
     setConfirmandoAgendamentoId(idAgendamento);
     try {
       const resposta = await apiFetch(`/api/agendamentos/${idAgendamento}/status`, {
@@ -286,11 +290,14 @@ export default function PainelWhatsApp({
       setErro(msg);
       onNotify?.(msg, 'error');
     } finally {
+      confirmandoRef.current = null;
       setConfirmandoAgendamentoId(null);
     }
   }
 
   async function processarLembretesAgora() {
+    if (processandoFilaRef.current) return;
+    processandoFilaRef.current = true;
     setProcessandoFila(true);
     try {
       const resposta = await apiFetch('/api/comunicacoes/whatsapp/processar-lembretes', {
@@ -317,6 +324,7 @@ export default function PainelWhatsApp({
       const msg = e instanceof Error ? e.message : 'Falha ao processar lembretes.';
       onNotify?.(msg, 'error');
     } finally {
+      processandoFilaRef.current = false;
       setProcessandoFila(false);
     }
   }

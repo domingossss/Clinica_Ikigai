@@ -218,11 +218,13 @@ function HistoricoPaciente({
           </div>
 
           <button
+            type="button"
             onClick={onClose}
             className="p-2 text-gray hover:text-dark hover:bg-light-gray rounded-xl transition-all cursor-pointer"
             title="Fechar (Esc)"
+            aria-label="Fechar histórico"
           >
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <svg aria-hidden="true" className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
@@ -235,6 +237,8 @@ function HistoricoPaciente({
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-gray font-bold text-[11px] mr-1">Filtrar:</span>
               <button
+                type="button"
+                aria-pressed={filtroStatus === 'TODOS'}
                 onClick={() => setFiltroStatus('TODOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'TODOS'
@@ -246,6 +250,7 @@ function HistoricoPaciente({
               </button>
               <button
                 type="button"
+                aria-pressed={filtroStatus === 'REALIZADOS'}
                 onClick={() => setFiltroStatus('REALIZADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'REALIZADOS'
@@ -257,6 +262,7 @@ function HistoricoPaciente({
               </button>
               <button
                 type="button"
+                aria-pressed={filtroStatus === 'AGENDADOS'}
                 onClick={() => setFiltroStatus('AGENDADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'AGENDADOS'
@@ -268,6 +274,7 @@ function HistoricoPaciente({
               </button>
               <button
                 type="button"
+                aria-pressed={filtroStatus === 'CANCELADOS'}
                 onClick={() => setFiltroStatus('CANCELADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'CANCELADOS'
@@ -351,6 +358,7 @@ function HistoricoPaciente({
 
               {onNovoAgendamento && (
                 <button
+                  type="button"
                   onClick={() => {
                     onClose();
                     onNovoAgendamento(pacienteId!);
@@ -503,6 +511,7 @@ function HistoricoPaciente({
           <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
             {onNovoAgendamento && (
               <button
+                type="button"
                 onClick={() => {
                   onClose();
                   onNovoAgendamento(pacienteId!);
@@ -516,6 +525,7 @@ function HistoricoPaciente({
               </button>
             )}
             <button
+              type="button"
               onClick={onClose}
               className="bg-white hover:bg-light-gray text-dark font-bold text-xs px-4 py-2 rounded-xl border border-gray/15 transition-all shadow-xs cursor-pointer"
             >

@@ -25,6 +25,11 @@ export function lerRascunhoProntuario<T extends object>(chave: string): Partial<
     }
     return parsed.dados;
   } catch {
+    try {
+      sessionStorage.removeItem(chave);
+    } catch {
+      /* ignora */
+    }
     return null;
   }
 }

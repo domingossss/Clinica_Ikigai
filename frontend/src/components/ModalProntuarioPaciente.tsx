@@ -506,7 +506,7 @@ export default function ModalProntuarioPaciente({
             className="text-white/80 hover:text-white p-1.5 rounded-xl hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label="Fechar prontuário"
           >
-            <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <svg aria-hidden="true" className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
@@ -557,7 +557,7 @@ export default function ModalProntuarioPaciente({
 
         {/* Corpo Principal */}
         {carregando ? (
-          <div className="p-12 text-center text-xs text-gray font-semibold">
+          <div role="status" className="p-12 text-center text-xs text-gray font-semibold">
             Carregando prontuário e linha do tempo do paciente…
           </div>
         ) : (

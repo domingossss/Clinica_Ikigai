@@ -24,6 +24,7 @@ import { registrarErro } from './middleware/security.js';
 import { fecharTransporteEmail, validarConfiguracaoEmail } from './services/emailService.js';
 import { limparTokensExpirados } from './services/tokensUsuario.js';
 import pool, { testarConexao, validarConfiguracaoBancoProducao } from './config/database.js';
+import { formatarDataHoraMySql } from './services/whatsapp/helpers.js';
 import {
   extrairOrigemValida,
   isAmbienteDesenvolvimentoOuTeste,
@@ -261,13 +262,16 @@ export async function executarLimpezaPeriodicaDados(): Promise<void> {
   await limparTokensExpirados();
   await pool.query('DELETE FROM sessao_usuario WHERE expira_em <= UTC_TIMESTAMP()');
   // Expurga sessões e eventos WhatsApp expirados (mantém 7 dias para auditoria de transbordo/idempotência)
+  const limiteRetencao = formatarDataHoraMySql(Date.now() - 7 * 24 * 60 * 60 * 1000);
   await pool.query(
-    'DELETE FROM whatsapp_sessao_conversa WHERE expira_em < DATE_SUB(NOW(), INTERVAL 7 DAY)'
+    'DELETE FROM whatsapp_sessao_conversa WHERE expira_em < ?',
+    [limiteRetencao]
   ).catch((erro: unknown) => {
     if ((erro as { code?: string })?.code !== 'ER_NO_SUCH_TABLE') registrarErro('[Limpeza] Falha ao limpar whatsapp_sessao_conversa:', erro);
   });
   await pool.query(
-    'DELETE FROM whatsapp_evento_processado WHERE expira_em < DATE_SUB(NOW(), INTERVAL 7 DAY)'
+    'DELETE FROM whatsapp_evento_processado WHERE expira_em < ?',
+    [limiteRetencao]
   ).catch((erro: unknown) => {
     if ((erro as { code?: string })?.code !== 'ER_NO_SUCH_TABLE') registrarErro('[Limpeza] Falha ao limpar whatsapp_evento_processado:', erro);
   });

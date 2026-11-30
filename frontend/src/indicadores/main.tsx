@@ -20,7 +20,9 @@ export default function IndicadoresDashboard() {
   const [avisoAtualizacao, setAvisoAtualizacao] = useState<string | null>(null);
 
   const usuarioEditandoPesquisa = (alvo?: EventTarget | null) => {
-    if (!document.querySelector('#patient-survey')) {
+    const formulario = document.querySelector('#patient-survey');
+    // Formulário ausente ou dentro de seção oculta (usuário voltou ao painel sem enviar): não há edição em andamento.
+    if (!formulario || formulario.closest('[hidden]')) {
       pesquisaAlteradaRef.current = false;
       return false;
     }

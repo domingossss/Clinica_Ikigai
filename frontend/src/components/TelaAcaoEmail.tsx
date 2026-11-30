@@ -223,7 +223,7 @@ export default function TelaAcaoEmail({
                   }}
                   className="flex-1 py-2.5 px-4 rounded-xl bg-dark text-white text-sm font-bold hover:opacity-90 transition-opacity cursor-pointer"
                 >
-                  Ir para o login
+                  {usuarioLogado ? 'Voltar ao sistema' : 'Ir para o login'}
                 </button>
               </div>
             </div>
@@ -358,7 +358,7 @@ export default function TelaAcaoEmail({
                 }}
                 className="w-full py-2 px-4 rounded-xl border border-gray/20 text-xs font-bold text-gray hover:text-dark hover:bg-light-gray transition-colors cursor-pointer"
               >
-                Voltar para o login
+                {usuarioLogado ? 'Voltar ao sistema' : 'Voltar para o login'}
               </button>
             </>
           )}

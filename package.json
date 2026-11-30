@@ -16,6 +16,7 @@
     "start": "npm run start --workspace backend",
     "test": "npm run test --workspace frontend && npm run test --workspace backend",
     "test:whatsapp": "npm run test:whatsapp --workspace backend",
+    "test:e2e": "playwright test",
     "test:whatsapp:baileys": "npm run test:whatsapp:baileys --workspace backend",
     "test:whatsapp:etapa2": "npm run test:whatsapp:etapa2 --workspace backend",
     "whatsapp:baileys": "npm run whatsapp:baileys --workspace backend",
@@ -27,14 +28,15 @@
     "db:seed:apresentacao": "npm run db:seed:apresentacao --workspace backend"
   },
   "devDependencies": {
-    "concurrently": "^9.0.0",
-    "minimatch": "11.0.1",
-    "eslint": "^10.3.0",
     "@eslint/js": "^10.0.1",
-    "typescript-eslint": "^8.59.2",
+    "@playwright/test": "^1.65.1",
+    "concurrently": "^9.0.0",
+    "eslint": "^10.3.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.2",
-    "globals": "^17.6.0"
+    "globals": "^17.6.0",
+    "minimatch": "11.0.1",
+    "typescript-eslint": "^8.59.2"
   },
   "overrides": {
     "minimatch": "$minimatch"

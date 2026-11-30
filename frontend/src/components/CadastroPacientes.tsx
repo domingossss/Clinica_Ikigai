@@ -500,8 +500,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                   <>
                     {/* Nome Completo */}
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">Nome Completo</label>
+                      <label htmlFor="paciente-nome" className="block text-xs font-bold text-dark mb-1">Nome Completo</label>
                       <input
+                        id="paciente-nome"
                         type="text"
                         placeholder="Ex: Carlos Augusto Souza"
                         value={form.nome_completo}
@@ -511,7 +512,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                         }`}
                       />
                       {errors.nome_completo && (
-                        <span className="text-[10px] text-red-500 font-bold mt-1 block">
+                        <span role="alert" className="text-[10px] text-red-500 font-bold mt-1 block">
                           {errors.nome_completo}
                         </span>
                       )}
@@ -605,7 +606,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                         </div>
                       )}
                       {errors.endereco && (
-                        <span className="text-[10px] text-red-500 font-bold mt-1 block">
+                        <span role="alert" className="text-[10px] text-red-500 font-bold mt-1 block">
                           {errors.endereco}
                         </span>
                       )}
@@ -617,8 +618,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                 {(isProfissional || (admin && editingPacienteId)) && (
                   <div className="space-y-3 pt-2 border-t border-gray/10">
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">Etapa do Tratamento</label>
+                      <label htmlFor="paciente-etapa" className="block text-xs font-bold text-dark mb-1">Etapa do Tratamento</label>
                       <select
+                        id="paciente-etapa"
                         value={form.etapa_tratamento}
                         onChange={e => handleInputChange('etapa_tratamento', e.target.value)}
                         className="w-full px-3.5 py-2 border border-gray/15 rounded-xl text-xs bg-white text-dark focus:outline-none focus:ring-2 focus:ring-primary/20"
@@ -632,8 +634,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                     </div>
 
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">Histórico Clínico / Evolução</label>
+                      <label htmlFor="paciente-historico" className="block text-xs font-bold text-dark mb-1">Histórico Clínico / Evolução</label>
                       <textarea
+                        id="paciente-historico"
                         rows={3}
                         placeholder="Queixas principais, evolução das sessões e conduta terapêutica..."
                         value={form.historico_clinico}
@@ -643,8 +646,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                     </div>
 
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">Observações Gerais</label>
+                      <label htmlFor="paciente-observacoes" className="block text-xs font-bold text-dark mb-1">Observações Gerais</label>
                       <textarea
+                        id="paciente-observacoes"
                         rows={2}
                         placeholder="Restrições, alergias ou observações do atendimento..."
                         value={form.observacoes}
@@ -700,6 +704,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
               <div className="relative min-w-[240px]">
                 <input
                   type="text"
+                  aria-label="Filtrar pacientes por nome, CPF ou WhatsApp"
                   placeholder="Filtrar por nome, CPF ou WhatsApp..."
                   value={searchTerm}
                   onChange={e => { setSearchTerm(e.target.value); setPagina(1); }}
@@ -766,17 +771,21 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                               </button>
                             )}
                             {admin && <button
+                              type="button"
                               onClick={() => handleAbrirHistorico(p)}
-                              title="Visualizar histórico de atendimentos (IK-77)"
+                              title="Visualizar histórico de atendimentos"
+                              aria-label={`Ver histórico de atendimentos de ${p.nome_completo}`}
                               className="p-1.5 bg-light-gray hover:bg-secondary/30 text-gray hover:text-primary-dark rounded-lg transition-colors cursor-pointer"
                             >
-                              <svg className="h-4 w-4 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                              <svg aria-hidden="true" className="h-4 w-4 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                               </svg>
                             </button>}
                             {usuarioLogado && !isProfissional && <button
+                              type="button"
                               onClick={() => handleEditClick(p)}
                               title="Editar paciente"
+                              aria-label={`Editar paciente ${p.nome_completo}`}
                               className="p-1.5 bg-light-gray hover:bg-primary/15 text-gray hover:text-primary rounded-lg transition-colors cursor-pointer"
                             >
                               <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -785,8 +794,10 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                             </button>}
                             {admin && (
                               <button
+                                type="button"
                                 onClick={() => handleDeleteClick(p.id, p.nome_completo)}
                                 title="Excluir paciente"
+                                aria-label={`Excluir paciente ${p.nome_completo}`}
                                 className="p-1.5 bg-light-gray hover:bg-red-500/15 text-gray hover:text-red-600 rounded-lg transition-colors cursor-pointer"
                               >
                                 <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">

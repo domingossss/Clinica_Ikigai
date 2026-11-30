@@ -1,6 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import pool, { ErroOperacao } from '../config/database.js';
+import { formatarDataHoraMySql } from '../services/whatsapp/helpers.js';
 import { registrarErro } from '../middleware/security.js';
 import { publicarAlteracao } from '../services/alteracoesClinica.js';
 import { confirmar, consultarAtendimento, prepararConfirmacaoWhatsApp, processarFila } from '../services/comunicacoes.js';
@@ -395,9 +396,9 @@ router.patch('/whatsapp/transbordos/:idSessao/resolver', async (req: Request, re
     const [result] = await pool.query<ResultSetHeader>(
       `UPDATE sessao_chatbot
        SET status_sessao = 'Duvida_Resolvida',
-           data_hora_fim = COALESCE(data_hora_fim, NOW())
+           data_hora_fim = COALESCE(data_hora_fim, ?)
        WHERE id_sessao = ? AND escalonado_humano = 1`,
-      [idSessao]
+      [formatarDataHoraMySql(Date.now()), idSessao]
     );
     if (result.affectedRows === 0) {
       throw new ErroOperacao(404, 'Sessão com transbordo humano não encontrada.');

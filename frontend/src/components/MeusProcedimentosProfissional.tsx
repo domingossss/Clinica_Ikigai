@@ -385,7 +385,7 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
           </div>
 
           {carregando ? (
-            <div className="p-8 text-center text-xs text-gray">Carregando seus procedimentos...</div>
+            <div role="status" className="p-8 text-center text-xs text-gray">Carregando seus procedimentos...</div>
           ) : meusProcedimentos.length === 0 ? (
             <div className="p-10 text-center space-y-2">
               <p className="text-sm font-bold text-dark">Você ainda não vinculou nenhum procedimento</p>
@@ -425,10 +425,10 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
                         {proc.categoria_nome}
                       </span>
                       <div className="mt-2.5 flex items-center gap-3 text-xs text-gray">
-                        <span>⏱️ <strong>{proc.duracao_minutos} min</strong></span>
-                        <span>•</span>
+                        <span><span aria-hidden="true">⏱️</span> <strong>{proc.duracao_minutos} min</strong></span>
+                        <span aria-hidden="true">•</span>
                         <span>
-                          💰{' '}
+                          <span aria-hidden="true">💰</span>{' '}
                           <strong className="text-dark">
                             {Number(proc.preco || 0).toLocaleString('pt-BR', {
                               style: 'currency',

@@ -346,6 +346,7 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
           <div className="flex items-center gap-3">
             {usuario && (usuario.perfil !== 'PROFISSIONAL' || usuario.profissional_id) && (
               <button
+                type="button"
                 disabled={Boolean(apiError)}
                 onClick={() => {
                   setBookingInitialPacienteId(undefined);
@@ -362,7 +363,7 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
                 }}
                 className="bg-primary hover:bg-primary-dark text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-md shadow-primary/10 hover:shadow-primary/25 active:scale-95 transition-all duration-150 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
               >
-                <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg aria-hidden="true" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
                 </svg>
                 {usuario?.perfil === 'PROFISSIONAL' ? 'Reserva excepcional' : 'Novo Agendamento'}

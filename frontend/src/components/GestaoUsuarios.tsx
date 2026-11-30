@@ -73,6 +73,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
   const [modalRequisitos, setModalRequisitos] = useState<DadosModalRequisitos | null>(null);
   const envioRef = useRef(false);
   const processandoRef = useRef<number | null>(null);
+  const salvandoEspecialidadeRef = useRef(false);
 
   const carregarDados = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -144,6 +145,8 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
       onNotify?.('Digite o nome da nova especialidade.', 'error');
       return;
     }
+    if (salvandoEspecialidadeRef.current) return;
+    salvandoEspecialidadeRef.current = true;
     setSalvandoEspecialidade(true);
     try {
       const res = await apiFetch('/api/categorias', {
@@ -163,6 +166,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : 'Erro ao criar especialidade.', 'error');
     } finally {
+      salvandoEspecialidadeRef.current = false;
       setSalvandoEspecialidade(false);
     }
   }
@@ -298,7 +302,8 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
   }
 
   async function reenviarConvite(u: UsuarioItem) {
-    if (processandoId !== null) return;
+    if (processandoRef.current !== null || processandoId !== null) return;
+    processandoRef.current = u.id;
     setProcessandoId(u.id);
     try {
       const res = await apiFetch(`/api/usuarios/${u.id}/reenviar-convite`, {
@@ -314,6 +319,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : 'Erro ao reenviar convite.', 'error');
     } finally {
+      processandoRef.current = null;
       setProcessandoId(null);
     }
   }
@@ -526,7 +532,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
             <div className="p-3.5 rounded-xl bg-secondary/10 border border-secondary/30 space-y-3">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="block text-xs font-bold text-primary-dark">
+                  <label htmlFor="usuario-especialidade" className="block text-xs font-bold text-primary-dark">
                     Especialidade *
                   </label>
                   <button
@@ -543,6 +549,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
 
                 {!criandoNovaEspecialidade ? (
                   <select
+                    id="usuario-especialidade"
                     required
                     value={especialidade}
                     onChange={e => {
@@ -569,6 +576,7 @@ export default function GestaoUsuarios({ usuarioLogadoId, onNotify, onProfission
                   <div className="space-y-2">
                     <div className="flex gap-2">
                       <input
+                        id="usuario-especialidade"
                         type="text"
                         value={novaEspecialidadeNome}
                         onChange={e => setNovaEspecialidadeNome(e.target.value)}

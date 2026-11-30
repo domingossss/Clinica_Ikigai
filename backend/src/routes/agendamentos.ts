@@ -1,5 +1,6 @@
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { carregarJanelasAgenda, obterJanelasAgenda } from '../services/janelasAgenda.js';
+import { formatarDataHoraMySql } from '../services/whatsapp/helpers.js';
 import servicosRouter from './servicos.js';
 import pacientesRouter from './pacientes.js';
 import profissionaisRouter from './profissionais.js';
@@ -523,7 +524,9 @@ router.put('/agendamentos/:id/status', async (req: Request, res: Response) => {
       }
       if (typeof status !== 'string' || !transicoes[atual.status]?.includes(status)) throw new ErroOperacao(409, 'Mudança de status não permitida para este atendimento.');
       const motivo = sanitizarTexto(typeof req.body.motivo === 'string' ? req.body.motivo : '') || ('Status alterado para ' + status);
-      await gravarHistorico(conexao, atual, status, req.usuario, () => conexao.query("UPDATE agendamento SET status = ?, checkin_recepcao = IF(? = 'Na Recepção' AND ?, 1, checkin_recepcao), data_hora_checkin = IF(? = 'Na Recepção', NOW(), data_hora_checkin), data_hora_inicio_atendimento = IF(? = 'Em Atendimento', NOW(), data_hora_inicio_atendimento), minutos_atraso = IF(? = 'Em Atendimento', GREATEST(0, TIMESTAMPDIFF(MINUTE, TIMESTAMP(data, horario_inicio), NOW())), minutos_atraso) WHERE id_agendamento = ?", [status, status, podeValidarChegada, status, status, status, id]), motivo);
+      // Horário da clínica enviado como parâmetro: independe do fuso configurado no servidor MySQL (ex.: UTC em cloud/Docker).
+      const agoraClinica = formatarDataHoraMySql(Date.now());
+      await gravarHistorico(conexao, atual, status, req.usuario, () => conexao.query("UPDATE agendamento SET status = ?, checkin_recepcao = IF(? = 'Na Recepção' AND ?, 1, checkin_recepcao), data_hora_checkin = IF(? = 'Na Recepção', ?, data_hora_checkin), data_hora_inicio_atendimento = IF(? = 'Em Atendimento', ?, data_hora_inicio_atendimento), minutos_atraso = IF(? = 'Em Atendimento', GREATEST(0, TIMESTAMPDIFF(MINUTE, TIMESTAMP(data, horario_inicio), ?)), minutos_atraso) WHERE id_agendamento = ?", [status, status, podeValidarChegada, status, agoraClinica, status, agoraClinica, status, agoraClinica, id]), motivo);
       return { status, alterado: true };
     });
     res.locals.semAlteracao = !statusAtual.alterado;
