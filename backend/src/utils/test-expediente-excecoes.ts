@@ -140,7 +140,7 @@ export async function runIntegrityRegressionTests() {
   const { identificarSessao, COOKIE_TOKEN_NAME } = await import('../middleware/auth.js');
   const { randomBytes } = await import('node:crypto');
   const token = randomBytes(32).toString('base64url');
-  const [conta] = await pool.query<any>("INSERT INTO usuario(nome,email,senha_hash,perfil) VALUES (?,?,?,?)", [operador.nome,operador.email,'indisponivel',operador.perfil]);
+  const [conta] = await pool.query<any>("INSERT INTO usuario(nome,email,email_verificado,senha_hash,perfil) VALUES (?,?,1,?,?)", [operador.nome,operador.email,'indisponivel',operador.perfil]);
   operador.id = conta.insertId;
   await pool.query('INSERT INTO sessao_usuario(identificador,id_usuario,expira_em) VALUES(?,?,UTC_TIMESTAMP()+INTERVAL 1 HOUR)',[identificarSessao(token),operador.id]);
   app.use((req, _res, next) => { req.usuario = operador; next(); });
@@ -289,7 +289,9 @@ export async function runIntegrityRegressionTests() {
     const semAlteracoes = await abrirFluxo();
     await semAlteracoes.proximo('pronto');
     // Consumir qualquer evento residual pendente de escritas anteriores antes do teste
-    while (await semAlteracoes.proximo('alteracao', 350) !== null) {}
+    while (await semAlteracoes.proximo('alteracao', 350) !== null) {
+      // descarta eventos SSE anteriores ao caso de teste
+    }
     const reservaRejeitada = await request('/agendamentos', 'POST', { ...reserva, horario_inicio: '12:00' });
     const consultaServicos = await request('/servicos');
     const eventoResidual = await semAlteracoes.proximo('alteracao', 300);

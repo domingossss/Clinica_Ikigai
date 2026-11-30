@@ -121,7 +121,9 @@ CREATE TABLE IF NOT EXISTS paciente (
     historico_clinico TEXT NULL,
     criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_paciente_nascimento (data_nascimento),
-    INDEX idx_paciente_whatsapp (whatsapp)
+    INDEX idx_paciente_whatsapp (whatsapp),
+    INDEX idx_paciente_telefone (telefone),
+    INDEX idx_paciente_criado_em (criado_em)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =====================================================================
@@ -138,23 +140,6 @@ CREATE TABLE IF NOT EXISTS sessao_chatbot (
     INDEX idx_sessao_data_inicio (data_hora_inicio),
     INDEX idx_sessao_status (status_sessao),
     INDEX idx_sessao_escalonado (escalonado_humano)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- =====================================================================
--- 7. TABELA: capacidade_diaria (Gestão de Vagas por Dia e Especialidade)
--- =====================================================================
-CREATE TABLE IF NOT EXISTS capacidade_diaria (
-    id_capacidade INT AUTO_INCREMENT PRIMARY KEY,
-    data_referencia DATE NOT NULL,
-    id_especialidade INT NULL,
-    vagas_totais INT NOT NULL DEFAULT 12,
-    observacao VARCHAR(255) NULL,
-    criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_capacidade_especialidade
-        FOREIGN KEY (id_especialidade) REFERENCES especialidade (id_especialidade)
-        ON DELETE CASCADE ON UPDATE CASCADE,
-    UNIQUE KEY uq_capacidade_data_esp (data_referencia, id_especialidade),
-    INDEX idx_capacidade_data (data_referencia)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =====================================================================
@@ -178,6 +163,7 @@ CREATE TABLE IF NOT EXISTS agendamento (
     modalidade_pagamento ENUM('Particular', 'Convenio') NOT NULL DEFAULT 'Particular',
     data_hora_checkin DATETIME NULL,
     checkin_recepcao TINYINT(1) NOT NULL DEFAULT 0,
+    reserva_excepcional TINYINT(1) NOT NULL DEFAULT 0,
     data_hora_inicio_atendimento DATETIME NULL,
     minutos_atraso INT NOT NULL DEFAULT 0,
     valor_cobrado DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -205,12 +191,14 @@ CREATE TABLE IF NOT EXISTS agendamento (
         FOREIGN KEY (id_agendamento_origem) REFERENCES agendamento (id_agendamento)
         ON DELETE SET NULL ON UPDATE CASCADE,
     INDEX idx_agendamento_data_status (data_hora_agendamento, status),
+    INDEX idx_agendamento_dia_status (data, status),
     INDEX idx_agendamento_grade (data, id_profissional, status),
     INDEX idx_agendamento_procedimento (id_procedimento),
     INDEX idx_agendamento_paciente (id_paciente),
     INDEX idx_agendamento_paciente_uuid (paciente_uuid),
     INDEX idx_agendamento_paciente_data_status (paciente_uuid, data, status),
-    INDEX idx_agendamento_origem (origem)
+    INDEX idx_agendamento_origem (origem),
+    INDEX idx_agendamento_escalonado (escalonado_humano, data_hora_agendamento)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =====================================================================
@@ -245,7 +233,8 @@ CREATE TABLE IF NOT EXISTS avaliacao_atendimento (
     CONSTRAINT fk_avaliacao_agendamento
         FOREIGN KEY (id_agendamento) REFERENCES agendamento (id_agendamento)
         ON DELETE CASCADE ON UPDATE CASCADE,
-    INDEX idx_avaliacao_nota (nota_nps)
+    INDEX idx_avaliacao_nota (nota_nps),
+    INDEX idx_avaliacao_data_resposta (data_resposta)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- =====================================================================
@@ -377,30 +366,8 @@ BEGIN
 END //
 DELIMITER ;
 
--- Auditoria automática no histórico de status
+-- Histórico de status é gravado transacionalmente pela aplicação em gravarHistorico()
 DROP TRIGGER IF EXISTS trg_agendamento_historico_status;
-DELIMITER //
-CREATE TRIGGER trg_agendamento_historico_status
-AFTER UPDATE ON agendamento
-FOR EACH ROW
-BEGIN
-    IF OLD.status != NEW.status THEN
-        INSERT INTO historico_status_agendamento (
-            id_agendamento,
-            status_anterior,
-            status_novo,
-            motivo,
-            alterado_por
-        ) VALUES (
-            NEW.id_agendamento,
-            OLD.status,
-            NEW.status,
-            COALESCE(NEW.motivo_cancelamento, 'Atualização de status'),
-            'Sistema'
-        );
-    END IF;
-END //
-DELIMITER ;
 
 SET FOREIGN_KEY_CHECKS = @OLD_FOREIGN_KEY_CHECKS;
 
@@ -467,7 +434,9 @@ CREATE TABLE IF NOT EXISTS usuario (
     nome VARCHAR(150) NOT NULL,
     login VARCHAR(100) NULL UNIQUE,
     email VARCHAR(150) NOT NULL UNIQUE,
-    senha_hash VARCHAR(255) NOT NULL,
+    email_verificado BOOLEAN NOT NULL DEFAULT FALSE,
+    email_verificado_em DATETIME NULL,
+    senha_hash VARCHAR(255) NULL,
     precisa_trocar_senha BOOLEAN NOT NULL DEFAULT FALSE,
     perfil ENUM('ADMIN', 'RECEPCAO', 'PROFISSIONAL') NOT NULL DEFAULT 'RECEPCAO',
     id_profissional INT NULL UNIQUE,
@@ -489,10 +458,39 @@ PREPARE ikigai_stmt FROM @ikigai_ddl;
 EXECUTE ikigai_stmt;
 DEALLOCATE PREPARE ikigai_stmt;
 
+SET @ikigai_ddl = (SELECT IF(COUNT(*) > 0, 'SELECT 1', 'ALTER TABLE usuario ADD COLUMN email_verificado BOOLEAN NOT NULL DEFAULT FALSE AFTER email') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'usuario' AND COLUMN_NAME = 'email_verificado');
+PREPARE ikigai_stmt FROM @ikigai_ddl;
+EXECUTE ikigai_stmt;
+DEALLOCATE PREPARE ikigai_stmt;
+
+SET @ikigai_ddl = (SELECT IF(COUNT(*) > 0, 'SELECT 1', 'ALTER TABLE usuario ADD COLUMN email_verificado_em DATETIME NULL AFTER email_verificado') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'usuario' AND COLUMN_NAME = 'email_verificado_em');
+PREPARE ikigai_stmt FROM @ikigai_ddl;
+EXECUTE ikigai_stmt;
+DEALLOCATE PREPARE ikigai_stmt;
+
+ALTER TABLE usuario MODIFY COLUMN senha_hash VARCHAR(255) NULL;
+
 SET @ikigai_ddl = (SELECT IF(COUNT(*) > 0, 'SELECT 1', 'ALTER TABLE usuario ADD COLUMN precisa_trocar_senha BOOLEAN NOT NULL DEFAULT FALSE AFTER senha_hash') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'usuario' AND COLUMN_NAME = 'precisa_trocar_senha');
 PREPARE ikigai_stmt FROM @ikigai_ddl;
 EXECUTE ikigai_stmt;
 DEALLOCATE PREPARE ikigai_stmt;
+
+CREATE TABLE IF NOT EXISTS token_acao_usuario (
+    id_token INT AUTO_INCREMENT PRIMARY KEY,
+    token_hash BINARY(32) NOT NULL UNIQUE,
+    id_usuario INT NOT NULL,
+    tipo ENUM('ATIVACAO_CONTA', 'REDEFINICAO_SENHA', 'CONFIRMACAO_EMAIL') NOT NULL,
+    email_destino VARCHAR(150) NOT NULL,
+    expira_em DATETIME NOT NULL,
+    usado_em DATETIME NULL,
+    criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    criado_por_id INT NULL,
+    INDEX idx_token_usuario_tipo (id_usuario, tipo, usado_em, expira_em),
+    INDEX idx_token_expira (expira_em),
+    CONSTRAINT fk_token_acao_usuario
+        FOREIGN KEY (id_usuario) REFERENCES usuario (id_usuario)
+        ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET @ikigai_ddl = (SELECT IF(COUNT(*) > 0, 'SELECT 1', 'ALTER TABLE paciente ADD COLUMN rg VARCHAR(30) NULL AFTER cpf') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'paciente' AND COLUMN_NAME = 'rg');
 PREPARE ikigai_stmt FROM @ikigai_ddl;
@@ -524,8 +522,41 @@ CREATE TABLE IF NOT EXISTS prontuario_consulta (
     exames_laudos TEXT NULL,
     criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     atualizado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    CONSTRAINT fk_prontuario_agendamento FOREIGN KEY (id_agendamento) REFERENCES agendamento (id_agendamento) ON DELETE CASCADE,
+    CONSTRAINT fk_prontuario_agendamento FOREIGN KEY (id_agendamento) REFERENCES agendamento (id_agendamento) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT fk_prontuario_paciente FOREIGN KEY (paciente_uuid) REFERENCES paciente (uuid) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT fk_prontuario_profissional FOREIGN KEY (id_profissional) REFERENCES profissional (id_profissional) ON DELETE RESTRICT ON UPDATE CASCADE,
+    CONSTRAINT fk_prontuario_autor FOREIGN KEY (autor_id) REFERENCES usuario (id_usuario) ON DELETE SET NULL ON UPDATE CASCADE,
     INDEX idx_prontuario_paciente_prof (paciente_uuid, id_profissional)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Trilha append-only de versões do prontuário por consulta (LGPD / imutabilidade clínica)
+CREATE TABLE IF NOT EXISTS prontuario_consulta_historico (
+    id_versao INT AUTO_INCREMENT PRIMARY KEY,
+    id_prontuario INT NOT NULL,
+    id_agendamento INT NOT NULL,
+    paciente_uuid VARCHAR(36) NOT NULL,
+    autor_id INT NULL,
+    autor_nome VARCHAR(150) NULL,
+    anterior JSON NULL,
+    posterior JSON NOT NULL,
+    registrado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_prontuario_hist_agendamento (id_agendamento, registrado_em),
+    INDEX idx_prontuario_hist_paciente (paciente_uuid, registrado_em)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Trilha append-only de auditoria de segurança e acessos sensíveis (LGPD)
+CREATE TABLE IF NOT EXISTS auditoria_seguranca (
+    id_auditoria BIGINT AUTO_INCREMENT PRIMARY KEY,
+    evento VARCHAR(60) NOT NULL,
+    ator_id INT NULL,
+    ator_perfil VARCHAR(20) NULL,
+    alvo_tipo VARCHAR(40) NULL,
+    alvo_id VARCHAR(64) NULL,
+    detalhes JSON NULL,
+    ip_origem VARCHAR(64) NULL,
+    criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_auditoria_evento_data (evento, criado_em),
+    INDEX idx_auditoria_ator (ator_id, criado_em)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS sessao_usuario (
@@ -533,6 +564,7 @@ CREATE TABLE IF NOT EXISTS sessao_usuario (
     id_usuario INT NOT NULL,
     expira_em DATETIME NOT NULL,
     KEY idx_sessao_usuario_expiracao (id_usuario, expira_em),
+    KEY idx_sessao_usuario_expira (expira_em),
     CONSTRAINT fk_sessao_usuario FOREIGN KEY (id_usuario) REFERENCES usuario(id_usuario) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -578,6 +610,7 @@ CREATE TABLE IF NOT EXISTS whatsapp_sessao_conversa (
     criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     atualizado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_whatsapp_sessao_expira (expira_em),
+    INDEX idx_whatsapp_sessao_atualizado (atualizado_em),
     INDEX idx_whatsapp_sessao_paciente (paciente_uuid),
     CONSTRAINT fk_whatsapp_sessao_chatbot
         FOREIGN KEY (id_sessao_chatbot) REFERENCES sessao_chatbot (id_sessao)

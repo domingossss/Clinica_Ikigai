@@ -1,7 +1,24 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import pool, { ErroOperacao, executarTransacao, type ConsultaBanco } from '../config/database.js';
 import { carregarJanelasAgenda, obterJanelasAgenda } from './janelasAgenda.js';
-import { calcularHorarioTermino, horarioCabeNasJanelas } from '../utils/validation.js';
+import { calcularHorarioTermino, horarioCabeNasJanelas, obterDataClinicaISO } from '../utils/validation.js';
+
+interface ProfissionalAtivoRow extends RowDataPacket { ativo: number; }
+interface ProcedimentoRow extends RowDataPacket { ativo: number; duracao_minutos: number; preco: number | string; }
+interface VinculoProcedimentoRow extends RowDataPacket {
+  duracao_minutos_profissional: number | null;
+  preco_profissional: number | string | null;
+  ativo_profissional: number;
+}
+interface AgendamentoConflitoRow extends RowDataPacket {
+  id_agendamento: number;
+  id_profissional: number;
+  data: string;
+  horario_inicio: string;
+  horario_fim: string;
+  excepcional: number;
+}
+interface IdProfissionalRow extends RowDataPacket { id_profissional: number; }
 
 // O bloqueio por profissional protege inclusive a primeira reserva do dia.
 export async function transacaoAgenda<T>(ids: number[] | null, executar: (conexao: PoolConnection) => Promise<T>): Promise<T> {
@@ -19,11 +36,11 @@ export async function transacaoAgenda<T>(ids: number[] | null, executar: (conexa
 }
 
 export async function validarReserva(banco: ConsultaBanco, profissionalId: number, servicoId: number, data: string, inicio: string, ignorarId = 0, excepcional = false) {
-  const [profissionais] = await banco.query<any[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profissionalId]);
+  const [profissionais] = await banco.query<ProfissionalAtivoRow[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profissionalId]);
   if (!profissionais.length || !profissionais[0].ativo) throw new ErroOperacao(400, 'Profissional inativo ou não cadastrado.');
-  const [servicos] = await banco.query<any[]>('SELECT * FROM procedimento WHERE id_procedimento = ? FOR SHARE', [servicoId]);
+  const [servicos] = await banco.query<ProcedimentoRow[]>('SELECT ativo, duracao_minutos, preco FROM procedimento WHERE id_procedimento = ? FOR SHARE', [servicoId]);
   if (!servicos.length || (!servicos[0].ativo && ignorarId === 0)) throw new ErroOperacao(400, 'Procedimento inativo ou não cadastrado.');
-  const [vinculos] = await banco.query<any[]>(
+  const [vinculos] = await banco.query<VinculoProcedimentoRow[]>(
     'SELECT duracao_minutos_profissional, preco_profissional, ativo_profissional FROM profissional_procedimento WHERE id_profissional = ? AND id_procedimento = ?',
     [profissionalId, servicoId]
   );
@@ -35,11 +52,11 @@ export async function validarReserva(banco: ConsultaBanco, profissionalId: numbe
   const fim = calcularHorarioTermino(inicio, duracao);
   const janelas = await obterJanelasAgenda(banco, profissionalId, data, excepcional);
   if (!horarioCabeNasJanelas(inicio, fim, janelas)) throw new ErroOperacao(409, 'Horário fora da jornada disponível, intervalo ou exceção da data (incluindo 15 minutos de respiro).');
-  const [conflitos] = await banco.query<any[]>(
+  const [conflitos] = await banco.query<RowDataPacket[]>(
     "SELECT id_agendamento FROM agendamento WHERE id_profissional = ? AND data = ? AND id_agendamento <> ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ?",
     [profissionalId, data, ignorarId, inicio, fim]);
   if (conflitos.length) throw new ErroOperacao(409, 'Conflito de agenda. O horário já está reservado.');
-  const [bloqueios] = await banco.query<any[]>(
+  const [bloqueios] = await banco.query<RowDataPacket[]>(
     'SELECT id_bloqueio FROM bloqueio_agenda WHERE id_profissional = ? AND data = ? AND ? < horario_fim AND horario_inicio < ?', [profissionalId, data, inicio, fim]);
   if (bloqueios.length) throw new ErroOperacao(409, 'Horário bloqueado na agenda.');
   const precoEfetivo = Number(vinculos[0].preco_profissional ?? servicos[0].preco);
@@ -49,36 +66,25 @@ export async function gravarHistorico(conexao: PoolConnection, agendamento: { id
   const tipo = status === 'Cancelado' ? 'CANCELAMENTO' : status === 'Reagendado' ? 'REAGENDAMENTO' : 'STATUS';
   const ocorrencias = [horarios?.anterior ?? null, horarios?.novo ?? null];
   const autor = usuario?.nome ?? 'Sistema';
-  const [anteriores] = await conexao.query<any[]>('SELECT COALESCE(MAX(id_historico), 0) AS ultimo FROM historico_status_agendamento WHERE id_agendamento = ?', [agendamento.id_agendamento]);
   await atualizar();
-  // Reaproveita o registro gerado pelo gatilho. Se o banco legado não tiver o gatilho,
-  // registra na mesma transação, sem perder nem duplicar a auditoria.
-  const [novos] = await conexao.query<any[]>('SELECT id_historico FROM historico_status_agendamento WHERE id_agendamento = ? AND id_historico > ? ORDER BY id_historico DESC LIMIT 1', [agendamento.id_agendamento, anteriores[0].ultimo]);
-  if (novos.length) {
-    await conexao.query('UPDATE historico_status_agendamento SET motivo = ?, tipo_evento = ?, alterado_por = ?, id_usuario = ?, ocorrencia_anterior = ?, ocorrencia_nova = ? WHERE id_historico = ?', [motivo, tipo, autor, usuario?.id ?? null, ...ocorrencias, novos[0].id_historico]);
-  } else {
-    await conexao.query('INSERT INTO historico_status_agendamento (id_agendamento, status_anterior, status_novo, motivo, tipo_evento, alterado_por, id_usuario, ocorrencia_anterior, ocorrencia_nova) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)', [agendamento.id_agendamento, agendamento.status, status, motivo, tipo, autor, usuario?.id ?? null, ...ocorrencias]);
-  }
+  await conexao.query(
+    'INSERT INTO historico_status_agendamento (id_agendamento, status_anterior, status_novo, motivo, tipo_evento, alterado_por, id_usuario, ocorrencia_anterior, ocorrencia_nova) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [agendamento.id_agendamento, agendamento.status, status, motivo, tipo, autor, usuario?.id ?? null, ...ocorrencias]
+  );
 }
 export const motivoReservaExcepcional = 'Reserva confirmada pelo profissional em dia fechado';
 
 export function reservaExcepcionalNaOcorrencia(alias: string): string {
-  return `EXISTS (
-    SELECT 1 FROM historico_status_agendamento AS criacao
-    WHERE criacao.id_agendamento = ${alias}.id_agendamento AND criacao.tipo_evento = 'CRIACAO'
-      AND criacao.motivo = '${motivoReservaExcepcional}'
-      AND NOT EXISTS (SELECT 1 FROM historico_status_agendamento AS mudanca
-        WHERE mudanca.id_agendamento = criacao.id_agendamento AND mudanca.tipo_evento = 'REAGENDAMENTO')
-  )`;
+  return `(${alias}.reserva_excepcional = 1)`;
 }
 
 export async function verificarAgendaAposConfiguracao(conexao: PoolConnection, profissionalId: number | null, data?: string, diasDaSemana?: number[]) {
   const params: unknown[] = [];
   let filtro = "status IN ('Agendado', 'Confirmado', 'Reagendado', 'Na Recepção', 'Em Atendimento')";
   if (profissionalId !== null) { filtro += ' AND id_profissional = ?'; params.push(profissionalId); }
-  if (data) { filtro += ' AND data = ?'; params.push(data); } else { filtro += ' AND data >= CURDATE()'; }
+  if (data) { filtro += ' AND data = ?'; params.push(data); } else { filtro += ' AND data >= ?'; params.push(obterDataClinicaISO()); }
   if (diasDaSemana?.length) { filtro += ' AND DAYOFWEEK(data) - 1 IN (?)'; params.push(diasDaSemana); }
-  const [agendamentos] = await conexao.query<any[]>(`SELECT id_agendamento, id_profissional, DATE_FORMAT(data, '%Y-%m-%d') AS data,
+  const [agendamentos] = await conexao.query<AgendamentoConflitoRow[]>(`SELECT id_agendamento, id_profissional, DATE_FORMAT(data, '%Y-%m-%d') AS data,
     horario_inicio, horario_fim, ${reservaExcepcionalNaOcorrencia('a')} AS excepcional FROM agendamento a WHERE ${filtro}`, params);
   const resolver = await carregarJanelasAgenda(conexao,
     [...new Set(agendamentos.map(ag => Number(ag.id_profissional)))],
@@ -89,7 +95,7 @@ export async function verificarAgendaAposConfiguracao(conexao: PoolConnection, p
   }
 }
 export async function profissionalDoAgendamento(id: number) {
-  const [rows] = await pool.query<any[]>('SELECT id_profissional FROM agendamento WHERE id_agendamento = ?', [id]);
+  const [rows] = await pool.query<IdProfissionalRow[]>('SELECT id_profissional FROM agendamento WHERE id_agendamento = ?', [id]);
   if (!rows.length) throw new ErroOperacao(404, 'Agendamento não encontrado.');
   return Number(rows[0].id_profissional);
 }

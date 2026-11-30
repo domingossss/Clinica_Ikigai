@@ -1,7 +1,7 @@
 import type { RowDataPacket } from 'mysql2/promise';
 import { executarTransacao } from '../config/database.js';
 import { carregarJanelasAgenda } from './janelasAgenda.js';
-import { converterHorarioParaMinutos, subtrairIntervalos } from '../utils/validation.js';
+import { converterHorarioParaMinutos, obterDataClinicaISO, subtrairIntervalos } from '../utils/validation.js';
 
 interface VinculoEspecialidade extends RowDataPacket {
   id_profissional: number;
@@ -37,8 +37,7 @@ async function processarAtualizacoes(): Promise<void> {
 
 async function coletarCapacidadeHoje(): Promise<void> {
   await executarTransacao(async conexao => {
-    const [datas] = await conexao.query<(RowDataPacket & { data: string })[]>("SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS data");
-    const data = datas[0].data;
+    const data = obterDataClinicaISO();
     const [profissionais] = await conexao.query<(RowDataPacket & { id_profissional: number })[]>('SELECT id_profissional FROM profissional WHERE ativo=1');
     const [especialidades] = await conexao.query<(RowDataPacket & { id_especialidade: number })[]>('SELECT id_especialidade FROM especialidade');
     const [vinculos] = await conexao.query<VinculoEspecialidade[]>(

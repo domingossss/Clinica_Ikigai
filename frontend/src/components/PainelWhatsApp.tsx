@@ -188,30 +188,31 @@ export default function PainelWhatsApp({
 
   useEffect(() => {
     const inicio = window.setTimeout(() => { void carregar(); }, 0);
-    const timer = window.setInterval(() => { void carregar(); }, 30000);
     return () => {
       window.clearTimeout(inicio);
-      window.clearInterval(timer);
       consultaRef.current?.abort();
     };
   }, [carregar]);
 
   useClinicUpdates(carregar, ['comunicacoes', 'agendamentos']);
 
+  const resolvendoRef = useRef<number | null>(null);
   async function resolverTransbordo(idSessao: number) {
-    const confirmacao = await Swal.fire({
-      icon: 'question',
-      titleText: 'Marcar atendimento como concluído?',
-      text: `Confirme que a recepção já atendeu a solicitação da sessão #${idSessao}.`,
-      showCancelButton: true,
-      confirmButtonText: 'Marcar como atendido',
-      cancelButtonText: 'Cancelar',
-      confirmButtonColor: '#0f766e',
-    });
-    if (!confirmacao.isConfirmed) return;
-
-    setResolvendoId(idSessao);
+    if (resolvendoRef.current !== null) return;
+    resolvendoRef.current = idSessao;
     try {
+      const confirmacao = await Swal.fire({
+        icon: 'question',
+        titleText: 'Marcar atendimento como concluído?',
+        text: `Confirme que a recepção já atendeu a solicitação da sessão #${idSessao}.`,
+        showCancelButton: true,
+        confirmButtonText: 'Marcar como atendido',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#0f766e',
+      });
+      if (!confirmacao.isConfirmed) return;
+
+      setResolvendoId(idSessao);
       const resposta = await apiFetch(`/api/comunicacoes/whatsapp/transbordos/${idSessao}/resolver`, {
         method: 'PATCH'
       });
@@ -241,6 +242,7 @@ export default function PainelWhatsApp({
       setErro(msg);
       onNotify?.(msg, 'error');
     } finally {
+      resolvendoRef.current = null;
       setResolvendoId(null);
     }
   }

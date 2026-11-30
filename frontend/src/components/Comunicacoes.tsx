@@ -53,7 +53,8 @@ export default function Comunicacoes({
   const numeroAtendimento = params.get('agendamento') || '';
   const estadoFiltro = params.get('estado') || '';
   const paginaFiltro = params.get('pagina') || '';
-  const pagina = Number(paginaFiltro || 1);
+  const paginaBruta = /^[1-9]\d*$/.test(paginaFiltro) ? Number(paginaFiltro) : 1;
+  const pagina = Number.isSafeInteger(paginaBruta) && paginaBruta >= 1 ? Math.min(paginaBruta, 100000) : 1;
   const numeroInvalido = numeroAtendimento !== '' &&
     (!/^[1-9]\d*$/.test(numeroAtendimento) || Number(numeroAtendimento) > 2147483647);
 
@@ -65,6 +66,9 @@ export default function Comunicacoes({
   const [enviando, setEnviando] = useState(false);
   const [confirmandoStatus, setConfirmandoStatus] = useState(false);
   const [abrindoWhatsApp, setAbrindoWhatsApp] = useState(false);
+  const enviandoRef = useRef(false);
+  const confirmandoRef = useRef(false);
+  const abrindoWhatsAppRef = useRef(false);
   const [linkWhatsApp, setLinkWhatsApp] = useState<{ buscaUrl: string; href: string } | null>(null);
   const [revisao, setRevisao] = useState(0);
   const [busca, setBusca] = useState<Busca | null>(null);
@@ -134,6 +138,8 @@ export default function Comunicacoes({
   }
 
   async function abrirWhatsApp(atendimento: Atendimento) {
+    if (abrindoWhatsAppRef.current) return;
+    abrindoWhatsAppRef.current = true;
     const aba = window.open('about:blank', '_blank');
     if (aba) aba.opener = null;
     setAbrindoWhatsApp(true);
@@ -153,11 +159,14 @@ export default function Comunicacoes({
       setAviso(e instanceof Error ? e.message : 'Não foi possível abrir a confirmação.');
       setRevisao(valor => valor + 1);
     } finally {
+      abrindoWhatsAppRef.current = false;
       setAbrindoWhatsApp(false);
     }
   }
 
   async function enviar(atendimento: Atendimento, tentativaAnterior?: number) {
+    if (enviandoRef.current) return;
+    enviandoRef.current = true;
     setEnviando(true);
     setAviso('');
     try {
@@ -168,10 +177,12 @@ export default function Comunicacoes({
       const json = await lerResposta<{ dados: Mensagem }>(resposta, 'Não foi possível solicitar a confirmação.');
       setAviso(rotulos[json.dados.estado] + (json.dados.erro ? ' · ' + json.dados.erro : ''));
     } catch (e) { setAviso(e instanceof Error ? e.message : 'Não foi possível obter o resultado do envio.'); }
-    finally { setEnviando(false); setRevisao(v => v + 1); }
+    finally { enviandoRef.current = false; setEnviando(false); setRevisao(v => v + 1); }
   }
 
   async function confirmarPresencaAtendimento(atendimentoAlvo: Atendimento) {
+    if (confirmandoRef.current) return;
+    confirmandoRef.current = true;
     setConfirmandoStatus(true);
     setAviso('');
     try {
@@ -199,6 +210,7 @@ export default function Comunicacoes({
       setAviso(msg);
       onNotify?.(msg, 'error');
     } finally {
+      confirmandoRef.current = false;
       setConfirmandoStatus(false);
       setRevisao(v => v + 1);
     }

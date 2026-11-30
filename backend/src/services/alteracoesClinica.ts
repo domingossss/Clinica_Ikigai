@@ -123,6 +123,7 @@ export function encerrarTodasConexoesSse(): void {
     }
   }
   conexoesPorUsuario.clear();
+  totalFluxos = 0;
 }
 
 export function acompanharAlteracoes(req: Request, res: Response): void {

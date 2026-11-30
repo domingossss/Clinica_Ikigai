@@ -1,11 +1,51 @@
-import type { ResultSetHeader } from 'mysql2/promise';
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { Router, type Request, type Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import pool, { ErroOperacao, executarTransacao } from '../config/database.js';
-import { sanitizarTexto, validarCPF, validarFormatoData, registrarErro } from '../middleware/security.js';
+import { sanitizarTexto, sanitizarTextoClinico, validarCPF, validarFormatoData, registrarErro } from '../middleware/security.js';
+import { registrarAuditoriaSeguranca } from '../services/auditoriaSeguranca.js';
 import { normalizarTelefone } from '../services/telefone.js';
 import { reservaExcepcionalNaOcorrencia } from '../services/reservasAgenda.js';
+import { obterDataClinicaISO } from '../utils/validation.js';
+import { extrairCodigoErroSql } from './validacaoAgenda.js';
+
 const router = Router();
+
+interface PacienteRow extends RowDataPacket {
+  id: string;
+  id_paciente: number;
+  versao: number;
+  nome_completo: string;
+  cpf: string | null;
+  rg: string | null;
+  data_nascimento: string | null;
+  sexo: string | null;
+  filiacao: string | null;
+  naturalidade: string | null;
+  telefone: string | null;
+  whatsapp: string | null;
+  endereco: string | null;
+  etapa_tratamento: string;
+  atendimento_status: string;
+  historico_clinico: string | null;
+  observacoes: string | null;
+  criado_em: string;
+}
+
+function responderErroPacientes(res: Response, error: unknown, contexto: string, mensagemInterna: string) {
+  if (error instanceof ErroOperacao) {
+    return res.status(error.status).json({ sucesso: false, erro: error.message });
+  }
+  const codigo = extrairCodigoErroSql(error);
+  if (codigo === 'ER_ROW_IS_REFERENCED_2') {
+    return res.status(409).json({ sucesso: false, erro: 'Registro com vínculos ou histórico não pode ser excluído.' });
+  }
+  if (codigo === 'ER_DUP_ENTRY') {
+    return res.status(409).json({ sucesso: false, erro: 'Já existe um cadastro com esses dados.' });
+  }
+  registrarErro(contexto, error);
+  return res.status(500).json({ sucesso: false, erro: mensagemInterna });
+}
 
 const camposCadastro = `p.uuid AS id, p.id_paciente, p.versao, p.nome AS nome_completo,
   p.cpf, p.telefone, p.whatsapp, p.endereco, p.etapa_tratamento, p.atendimento_status, p.criado_em`;
@@ -26,7 +66,7 @@ function escopoPaciente(req: Request) {
 function consultarPaciente(req: Request, id: string, campos = camposCadastro) {
   const chave = /^\d+$/.test(id) ? 'p.id_paciente' : 'p.uuid';
   const { clausula, parametros } = escopoPaciente(req);
-  return pool.query<any[]>(`SELECT ${campos} FROM paciente AS p WHERE ${chave} = ?${clausula} LIMIT 1`, [id, ...parametros]);
+  return pool.query<PacienteRow[]>(`SELECT ${campos} FROM paciente AS p WHERE ${chave} = ?${clausula} LIMIT 1`, [id, ...parametros]);
 }
 type Evolucao = { etapa_tratamento: string; historico_clinico: string | null; observacoes: string | null };
 
@@ -46,27 +86,24 @@ function gravarEdicaoPaciente(req: Request, paciente: { id: string } & Evolucao,
   });
 }
 
-router.get('/pacientes', async (req: Request, res: Response): Promise<any> => {
+router.get('/pacientes', async (req: Request, res: Response) => {
   try {
     const pagina = Math.max(1, Math.min(100000, Number(req.query.pagina) || 1));
     const limite = Math.max(1, Math.min(100, Number(req.query.limite) || 100));
     if (!Number.isInteger(pagina) || !Number.isInteger(limite)) return res.status(400).json({sucesso:false,erro:'Paginação inválida.'});
-    const busca = String(req.query.busca || '').slice(0,150);
-    const termo = '%' + busca + '%';
+    const busca = String(req.query.busca || '').trim().slice(0, 150);
     const escopo = escopoPaciente(req);
-    const filtro = '(p.nome LIKE ? OR p.cpf LIKE ? OR p.telefone LIKE ?)' + escopo.clausula;
-    const filtros = [termo, termo, termo, ...escopo.parametros];
-    const [total] = await pool.query<any[]>('SELECT COUNT(*) AS total FROM paciente AS p WHERE ' + filtro, filtros);
+    const temBusca = busca.length > 0;
+    const termo = '%' + busca + '%';
+    const filtro = (temBusca ? '(p.nome LIKE ? OR p.cpf LIKE ? OR p.telefone LIKE ?)' : '1=1') + escopo.clausula;
+    const filtros = temBusca ? [termo, termo, termo, ...escopo.parametros] : [...escopo.parametros];
+    const [total] = await pool.query<(RowDataPacket & { total: number })[]>('SELECT COUNT(*) AS total FROM paciente AS p WHERE ' + filtro, filtros);
     const camposClinicos = req.usuario?.perfil === 'RECEPCAO' ? '' : ', p.observacoes, p.historico_clinico';
-    const [rows] = await pool.query(`SELECT ${camposCadastro}${camposClinicos}
+    const [rows] = await pool.query<RowDataPacket[]>(`SELECT ${camposCadastro}${camposClinicos}
       FROM paciente AS p WHERE ${filtro} ORDER BY p.criado_em DESC, p.uuid LIMIT ? OFFSET ?`, [...filtros, limite, (pagina - 1) * limite]);
     return res.status(200).json({ sucesso:true, dados:rows, total:total[0].total, pagina, limite });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar pacientes:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar pacientes.' });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao buscar pacientes:', 'Erro interno ao buscar pacientes.');
   }
 });
 
@@ -77,7 +114,7 @@ router.get('/pacientes', async (req: Request, res: Response): Promise<any> => {
 // CA02 — Informações mínimas: data, procedimento, profissional, situação (status)
 // CA03 — Sem histórico: informa que não existem registros (total: 0, historico: [])
 // ============================================================================
-router.get('/pacientes/:id/historico', async (req: Request, res: Response): Promise<any> => {
+router.get('/pacientes/:id/historico', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { ordem = 'DESC' } = req.query;
@@ -100,7 +137,7 @@ router.get('/pacientes/:id/historico', async (req: Request, res: Response): Prom
     const paciente = pacientes[0];
 
     // 2. Buscar histórico de atendimentos em ordem cronológica (CA01 e CA02)
-    const [historico]: any = await pool.query(
+    const [historico] = await pool.query<RowDataPacket[]>(
       `SELECT 
          a.id_agendamento AS id,
          DATE_FORMAT(a.data, '%Y-%m-%d') AS data,
@@ -130,7 +167,6 @@ router.get('/pacientes/:id/historico', async (req: Request, res: Response): Prom
       [paciente.id, paciente.id_paciente, ...(profissionalId === undefined ? [] : [profissionalId])]
     );
 
-    // Resposta estruturada para atender CA01, CA02 e CA03
     return res.status(200).json({
       sucesso: true,
       mensagem: historico.length > 0 
@@ -153,22 +189,15 @@ router.get('/pacientes/:id/historico', async (req: Request, res: Response): Prom
       }
     });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar histórico do paciente:', error);
-    return res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno ao consultar o histórico de atendimentos do paciente.'
-    });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao buscar histórico do paciente:', 'Erro interno ao consultar o histórico de atendimentos do paciente.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: GET /api/pacientes/:id (Detalhes de um paciente por ID ou UUID)
 // ============================================================================
-router.get('/pacientes/:id', async (req: Request, res: Response): Promise<any> => {
+router.get('/pacientes/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
@@ -183,19 +212,15 @@ router.get('/pacientes/:id', async (req: Request, res: Response): Promise<any> =
     }
 
     return res.status(200).json({ sucesso: true, dados: rows[0] });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar paciente por ID:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar paciente.' });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao buscar paciente por ID:', 'Erro interno ao buscar paciente.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: POST /api/pacientes (Criar novo paciente sanitizado com UUID)
 // ============================================================================
-router.post('/pacientes', async (req: Request, res: Response): Promise<any> => {
+router.post('/pacientes', async (req: Request, res: Response) => {
   try {
     const { nome_completo, cpf, telefone, endereco } = req.body;
 
@@ -206,11 +231,9 @@ router.post('/pacientes', async (req: Request, res: Response): Promise<any> => {
       });
     }
 
-    // Sanitizar numeros removendo tudo exceto digitos
     const cleanCpf = cpf.replace(/\D/g, '');
     const cleanTelefone = normalizarTelefone(telefone);
 
-    // Validacao algoritmica de CPF (digitos verificadores + rejeicao de CPFs com digitos iguais)
     if (!validarCPF(cleanCpf)) {
       return res.status(400).json({
         sucesso: false,
@@ -225,29 +248,23 @@ router.post('/pacientes', async (req: Request, res: Response): Promise<any> => {
       });
     }
 
-    // Validar CPF único
-    const [existing] = await pool.query('SELECT uuid AS id FROM paciente WHERE cpf = ?', [cleanCpf]);
-    if ((existing as any[]).length > 0) {
+    const [existing] = await pool.query<RowDataPacket[]>('SELECT uuid AS id FROM paciente WHERE cpf = ?', [cleanCpf]);
+    if (existing.length > 0) {
       return res.status(400).json({
         sucesso: false,
         erro: 'Este CPF já está cadastrado no sistema.'
       });
     }
 
-    // Gerar ID UUID v4 nativamente no Node.js
     const id = randomUUID();
-
-    // Sanitizar campos de texto (prevencao de XSS armazenado)
     const nomeSanitizado = sanitizarTexto(nome_completo);
     const enderecoSanitizado = sanitizarTexto(endereco);
 
-    // Salvar paciente no MySQL (mapeando whatsapp para o telefone limpo)
     await pool.query(
       `INSERT INTO paciente (uuid, nome, cpf, telefone, whatsapp, endereco) 
        VALUES (?, ?, ?, ?, ?, ?)`,
       [id, nomeSanitizado, cleanCpf, cleanTelefone, cleanTelefone, enderecoSanitizado]
     );
-
 
     return res.status(201).json({
       sucesso: true,
@@ -260,22 +277,15 @@ router.post('/pacientes', async (req: Request, res: Response): Promise<any> => {
         endereco: enderecoSanitizado
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao cadastrar paciente:', error);
-    return res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno no servidor ao processar o cadastro do paciente.'
-    });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao cadastrar paciente:', 'Erro interno no servidor ao processar o cadastro do paciente.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: POST /api/pacientes/rapido (Pré-cadastro com apenas Nome e WhatsApp)
 // ============================================================================
-router.post('/pacientes/rapido', async (req: Request, res: Response): Promise<any> => {
+router.post('/pacientes/rapido', async (req: Request, res: Response) => {
   try {
     const { nome_completo, whatsapp, telefone, cpf } = req.body;
 
@@ -299,7 +309,7 @@ router.post('/pacientes/rapido', async (req: Request, res: Response): Promise<an
     const finalCpf = cpf ? cpf.replace(/\D/g, '') : null;
     if (finalCpf !== null && !validarCPF(finalCpf)) return res.status(400).json({ sucesso:false, erro:'CPF inválido.' });
     if (finalCpf) {
-      const [duplicados] = await pool.query<any[]>('SELECT uuid AS id FROM paciente WHERE cpf = ?', [finalCpf]);
+      const [duplicados] = await pool.query<RowDataPacket[]>('SELECT uuid AS id FROM paciente WHERE cpf = ?', [finalCpf]);
       if (duplicados.length) return res.status(409).json({ sucesso:false, erro:'CPF já cadastrado. Selecione o paciente existente.' });
     }
     const id = randomUUID();
@@ -317,7 +327,6 @@ router.post('/pacientes/rapido', async (req: Request, res: Response): Promise<an
       ]
     );
 
-
     return res.status(201).json({
       sucesso: true,
       mensagem: 'Paciente pré-cadastrado com sucesso!',
@@ -329,24 +338,12 @@ router.post('/pacientes/rapido', async (req: Request, res: Response): Promise<an
         telefone: cleanTelefone
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro no pré-cadastro rápido de paciente:', error);
-    return res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno ao realizar pré-cadastro do paciente.'
-    });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro no pré-cadastro rápido de paciente:', 'Erro interno ao realizar pré-cadastro do paciente.');
   }
 });
 
-// ============================================================================
-// ENDPOINT: GET /api/profissionais (Listar todos os profissionais/terapeutas)
-// Permite filtrar por procedimento_id ou servico_id (IK-80 CA03)
-// ============================================================================
-
-router.put('/pacientes/:id', async (req: Request, res: Response): Promise<any> => {
+router.put('/pacientes/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { nome_completo, cpf, telefone, endereco, etapa_tratamento, historico_clinico, observacoes, atendimento_status } = req.body;
@@ -426,8 +423,8 @@ router.put('/pacientes/:id', async (req: Request, res: Response): Promise<any> =
     }
 
     // Verificar se o novo CPF já está cadastrado em outro paciente
-    const [dupCpf] = await pool.query('SELECT uuid AS id FROM paciente WHERE cpf = ? AND uuid != ?', [cleanCpf, pacienteUuid]);
-    if ((dupCpf as any[]).length > 0) {
+    const [dupCpf] = await pool.query<RowDataPacket[]>('SELECT uuid AS id FROM paciente WHERE cpf = ? AND uuid != ?', [cleanCpf, pacienteUuid]);
+    if (dupCpf.length > 0) {
       return res.status(400).json({ sucesso: false, erro: 'Este CPF já está cadastrado em outro paciente.' });
     }
 
@@ -473,26 +470,18 @@ router.put('/pacientes/:id', async (req: Request, res: Response): Promise<any> =
       }
     });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar paciente:', error);
-    return res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno no servidor ao atualizar o paciente.'
-    });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao atualizar paciente:', 'Erro interno no servidor ao atualizar o paciente.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: DELETE /api/pacientes/:id (Excluir paciente sem vínculos de histórico)
 // ============================================================================
-router.delete('/pacientes/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/pacientes/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    // Verificar se o paciente existe (suporta UUID ou id_paciente numérico)
     const [existing] = await consultarPaciente(req, id, 'p.uuid AS id');
     if (existing.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Paciente nao cadastrado.' });
@@ -502,27 +491,29 @@ router.delete('/pacientes/:id', async (req: Request, res: Response): Promise<any
     // A chave estrangeira impede excluir pacientes com histórico de agendamentos.
     await pool.query('DELETE FROM paciente WHERE uuid = ?', [pacienteUuid]);
 
+    void registrarAuditoriaSeguranca({
+      evento: 'PACIENTE_EXCLUIDO',
+      atorId: req.usuario?.id ?? null,
+      atorPerfil: req.usuario?.perfil ?? null,
+      alvoTipo: 'paciente',
+      alvoId: pacienteUuid,
+      req,
+    });
+
     return res.status(200).json({
       sucesso: true,
       mensagem: 'Paciente excluído com sucesso!'
     });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso:false, erro:error.message });
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao excluir paciente:', error);
-    return res.status(500).json({
-      sucesso: false,
-      erro: 'Erro interno no servidor ao excluir o paciente.'
-    });
+  } catch (error: unknown) {
+    return responderErroPacientes(res, error, 'Erro ao excluir paciente:', 'Erro interno no servidor ao excluir o paciente.');
   }
 });
 
 // ============================================================================
 // ENDPOINTS: PRONTUÁRIO CLÍNICO COMPLETO E LINHA DO TEMPO VERTICAL DO PACIENTE
 // ============================================================================
-router.get('/pacientes/:id/prontuario', async (req: Request, res: Response): Promise<any> => {
+router.get('/pacientes/:id/prontuario', async (req: Request, res: Response) => {
   try {
     if (req.usuario?.perfil === 'RECEPCAO') {
       return res.status(403).json({ sucesso: false, erro: 'O prontuário clínico é restrito à equipe clínica.' });
@@ -547,8 +538,14 @@ router.get('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
     }
 
     const paciente = pacientes[0];
+    void registrarAuditoriaSeguranca({
+      evento: 'PRONTUARIO_LEITURA',
+      alvoTipo: 'paciente',
+      alvoId: String(paciente.id),
+      req,
+    });
 
-    const [consultas]: any = await pool.query(
+    const [consultas] = await pool.query<RowDataPacket[]>(
       `SELECT
          a.id_agendamento AS id,
          DATE_FORMAT(a.data, '%Y-%m-%d') AS data,
@@ -589,14 +586,14 @@ router.get('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
         linha_do_tempo: consultas,
       },
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso: false, erro: error.message });
     registrarErro('Erro ao buscar prontuário completo do paciente:', error);
     return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar prontuário do paciente.' });
   }
 });
 
-router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Promise<any> => {
+router.put('/pacientes/:id/prontuario', async (req: Request, res: Response) => {
   try {
     if (req.usuario?.perfil === 'RECEPCAO') {
       return res.status(403).json({ sucesso: false, erro: 'A recepção não possui permissão para editar o prontuário clínico.' });
@@ -635,6 +632,11 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
       const texto = sanitizarTexto(String(val)).trim();
       return texto ? texto.slice(0, max) : null;
     };
+    const limparClinico = (val: unknown, max = 5000): string | null => {
+      if (val === undefined || val === null) return null;
+      const texto = sanitizarTextoClinico(String(val)).trim();
+      return texto ? texto.slice(0, max) : null;
+    };
 
     const isProfissional = profissionalId !== null;
     let dataNascFinal = pacienteAtual.data_nascimento;
@@ -654,7 +656,7 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
           if (!validarFormatoData(dataNascRaw)) {
             return res.status(400).json({ sucesso: false, erro: 'Data de nascimento inválida.' });
           }
-          const hojeClinica = new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(new Date());
+          const hojeClinica = obterDataClinicaISO();
           if (dataNascRaw > hojeClinica) {
             return res.status(400).json({ sucesso: false, erro: 'A data de nascimento não pode ser futura.' });
           }
@@ -684,19 +686,19 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
       ? (limparOpcional(req.body.etapa_tratamento, 100) || 'Avaliação')
       : (pacienteAtual.etapa_tratamento || 'Avaliação');
 
-    const anamnese = limparOpcional(req.body?.anamnese);
-    const exameFisico = limparOpcional(req.body?.exame_fisico);
-    const hipotesesDiagnosticas = limparOpcional(req.body?.hipoteses_diagnosticas);
-    const prescricoes = limparOpcional(req.body?.prescricoes);
-    const evolucao = limparOpcional(req.body?.evolucao);
-    const examesLaudos = limparOpcional(req.body?.exames_laudos);
+    const anamnese = limparClinico(req.body?.anamnese);
+    const exameFisico = limparClinico(req.body?.exame_fisico);
+    const hipotesesDiagnosticas = limparClinico(req.body?.hipoteses_diagnosticas);
+    const prescricoes = limparClinico(req.body?.prescricoes);
+    const evolucao = limparClinico(req.body?.evolucao);
+    const examesLaudos = limparClinico(req.body?.exames_laudos);
 
     // Preserva historico_clinico e observacoes globais sem sobrescrevê-los com consultas antigas
     const historicoGeralFinal = req.body?.historico_clinico !== undefined
-      ? limparOpcional(req.body.historico_clinico)
+      ? limparClinico(req.body.historico_clinico)
       : pacienteAtual.historico_clinico;
     const observacoesGeralFinal = req.body?.observacoes !== undefined
-      ? limparOpcional(req.body.observacoes)
+      ? limparClinico(req.body.observacoes)
       : pacienteAtual.observacoes;
 
     const agendamentoId = req.body?.agendamento_id ? Number(req.body.agendamento_id) : null;
@@ -758,7 +760,7 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
       }
 
       if (agendamentoId && Number.isSafeInteger(agendamentoId) && agendamentoId > 0) {
-        const [ags]: any = await conexao.query(
+        const [ags] = await conexao.query<RowDataPacket[]>(
           `SELECT a.id_agendamento, a.id_profissional, a.status, a.checkin_recepcao,
                   ${reservaExcepcionalNaOcorrencia('a')} AS excepcional
            FROM agendamento a
@@ -782,7 +784,31 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
           }
         }
 
-        await conexao.query(
+        const [prontExistente] = await conexao.query<RowDataPacket[]>(
+          `SELECT id_prontuario, anamnese, exame_fisico, hipoteses_diagnosticas, prescricoes, evolucao, exames_laudos
+           FROM prontuario_consulta WHERE id_agendamento = ? FOR UPDATE`,
+          [agendamentoId]
+        );
+        const anteriorPront = prontExistente[0]
+          ? {
+              anamnese: prontExistente[0].anamnese ?? null,
+              exame_fisico: prontExistente[0].exame_fisico ?? null,
+              hipoteses_diagnosticas: prontExistente[0].hipoteses_diagnosticas ?? null,
+              prescricoes: prontExistente[0].prescricoes ?? null,
+              evolucao: prontExistente[0].evolucao ?? null,
+              exames_laudos: prontExistente[0].exames_laudos ?? null,
+            }
+          : null;
+        const posteriorPront = {
+          anamnese,
+          exame_fisico: exameFisico,
+          hipoteses_diagnosticas: hipotesesDiagnosticas,
+          prescricoes,
+          evolucao,
+          exames_laudos: examesLaudos,
+        };
+
+        const [upsertRes] = await conexao.query<ResultSetHeader>(
           `INSERT INTO prontuario_consulta
              (id_agendamento, paciente_uuid, id_profissional, autor_id, autor_nome, anamnese, exame_fisico, hipoteses_diagnosticas, prescricoes, evolucao, exames_laudos)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -809,7 +835,35 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
             examesLaudos,
           ]
         );
+
+        const idProntuario = prontExistente[0]?.id_prontuario
+          ? Number(prontExistente[0].id_prontuario)
+          : Number(upsertRes.insertId);
+        if (!anteriorPront || JSON.stringify(anteriorPront) !== JSON.stringify(posteriorPront)) {
+          await conexao.query(
+            `INSERT INTO prontuario_consulta_historico
+               (id_prontuario, id_agendamento, paciente_uuid, autor_id, autor_nome, anterior, posterior)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [
+              idProntuario,
+              agendamentoId,
+              pacienteAtual.id,
+              req.usuario?.id ?? null,
+              req.usuario?.nome ?? null,
+              anteriorPront ? JSON.stringify(anteriorPront) : null,
+              JSON.stringify(posteriorPront),
+            ]
+          );
+        }
       }
+    });
+
+    void registrarAuditoriaSeguranca({
+      evento: 'PRONTUARIO_EDICAO',
+      alvoTipo: 'paciente',
+      alvoId: String(pacienteAtual.id),
+      detalhes: agendamentoId ? { agendamento_id: agendamentoId, versao: novaVersao } : { versao: novaVersao },
+      req,
     });
 
     return res.status(200).json({
@@ -817,7 +871,7 @@ router.put('/pacientes/:id/prontuario', async (req: Request, res: Response): Pro
       mensagem: 'Prontuário do paciente salvo com sucesso!',
       dados: { versao: novaVersao },
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     if (error instanceof ErroOperacao) return res.status(error.status).json({ sucesso: false, erro: error.message });
     registrarErro('Erro ao salvar prontuário do paciente:', error);
     return res.status(500).json({ sucesso: false, erro: 'Erro interno ao salvar prontuário do paciente.' });

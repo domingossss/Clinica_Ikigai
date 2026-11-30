@@ -1,5 +1,6 @@
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import pool, { ErroOperacao, executarTransacao } from '../config/database.js';
+import { registrarErro } from '../middleware/security.js';
 import { obterProvedor, type PedidoMensagem, type ProvedorMensagens, type ResultadoEnvio } from './provedorMensagens.js';
 
 import { numeroWhatsApp } from './telefone.js';
@@ -167,7 +168,7 @@ export function iniciarLembretes() {
   async function executar() {
     if (rodando) return;
     rodando = true;
-    try { await processarFila(); } catch { console.error('[Comunicação] Falha ao processar a fila.'); }
+    try { await processarFila(); } catch (erro) { registrarErro('[Comunicação] Falha ao processar a fila.', erro); }
     finally { rodando = false; }
   }
   void executar();

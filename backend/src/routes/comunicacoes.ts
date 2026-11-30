@@ -1,10 +1,12 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import pool, { ErroOperacao } from '../config/database.js';
+import { registrarErro } from '../middleware/security.js';
 import { publicarAlteracao } from '../services/alteracoesClinica.js';
 import { confirmar, consultarAtendimento, prepararConfirmacaoWhatsApp, processarFila } from '../services/comunicacoes.js';
 import { obterProvedor } from '../services/provedorMensagens.js';
 import { obterStatusConexaoWhatsApp } from '../services/whatsappRuntime.js';
+import { obterDataClinicaISO } from '../utils/validation.js';
 
 const router = Router();
 const estados = ['PENDENTE', 'SUBMETIDA', 'ENTREGUE', 'FALHA', 'INCERTA'];
@@ -106,6 +108,28 @@ router.post('/:agendamentoId/confirmacao', async (req: Request, res: Response, n
   } catch (erro) { responderErro(erro, res, next); }
 });
 
+router.get('/whatsapp/resumo', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const [[row]] = await pool.query<RowDataPacket[]>(
+      `SELECT COUNT(*) AS pendentes
+       FROM sessao_chatbot
+       WHERE escalonado_humano = 1 AND status_sessao = 'Em_Andamento'`
+    );
+    const provedor = obterProvedor();
+    const statusBaileys = obterStatusConexaoWhatsApp();
+    res.json({
+      sucesso: true,
+      dados: {
+        transbordos_pendentes: Number(row?.pendentes || 0),
+        conectado: statusBaileys.status === 'connected',
+        prontoParaEnvio: Boolean(provedor && (!provedor.pronto || provedor.pronto())),
+      },
+    });
+  } catch (erro) {
+    responderErro(erro, res, next);
+  }
+});
+
 router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const estado = req.query.estado;
@@ -157,7 +181,8 @@ router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFun
       if (typeof row.contexto_json === 'string' && row.contexto_json) {
         try {
           contexto = JSON.parse(row.contexto_json);
-        } catch {
+        } catch (erro) {
+          registrarErro('[Comunicacoes] contexto_json inválido em whatsapp_sessao_conversa:', erro);
           contexto = {};
         }
       }
@@ -189,43 +214,8 @@ router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFun
       };
     });
 
-    // Fallback para sessões antigas sem paciente_uuid salvo: identifica pelo final de 4 dígitos quando houver correspondência única
-    const finaisSemPaciente = [...new Set(
-      transbordosParciais
-        .filter(t => !t.paciente_nome && t.contato_final && /^\d{4}$/.test(t.contato_final))
-        .map(t => t.contato_final as string)
-    )];
-    const mapaPorFinal = new Map<string, { uuid: string; nome: string; count: number }>();
-    if (finaisSemPaciente.length > 0) {
-      const placeholdersFinais = finaisSemPaciente.map(() => '?').join(', ');
-      const [pacsPorFinal] = await pool.query<RowDataPacket[]>(
-        `SELECT uuid, nome,
-                RIGHT(REGEXP_REPLACE(COALESCE(NULLIF(whatsapp, ''), telefone, ''), '[^0-9]', ''), 4) AS final4
-         FROM paciente
-         WHERE RIGHT(REGEXP_REPLACE(COALESCE(NULLIF(whatsapp, ''), telefone, ''), '[^0-9]', ''), 4) IN (${placeholdersFinais})`,
-        finaisSemPaciente
-      );
-      for (const pac of pacsPorFinal) {
-        const f4 = String(pac.final4 || '');
-        if (!f4) continue;
-        const atual = mapaPorFinal.get(f4);
-        if (!atual) {
-          mapaPorFinal.set(f4, { uuid: String(pac.uuid), nome: String(pac.nome), count: 1 });
-        } else {
-          atual.count += 1;
-        }
-      }
-    }
-
-    const transbordosComPaciente = transbordosParciais.map(item => {
-      if (!item.paciente_nome && item.contato_final) {
-        const match = mapaPorFinal.get(item.contato_final);
-        if (match && match.count === 1) {
-          return { ...item, paciente_uuid: match.uuid, paciente_nome: match.nome };
-        }
-      }
-      return item;
-    });
+    // Não faz pareamento heurístico por 4 últimos dígitos (evita colisão/exposição cruzada LGPD)
+    const transbordosComPaciente = transbordosParciais;
 
     // Anexa o próximo agendamento pendente de confirmação (Agendado / Reagendado) de cada paciente identificado
     const uuidsTransbordo = [...new Set(
@@ -254,9 +244,9 @@ router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFun
          LEFT JOIN profissional pr ON pr.id_profissional = a.id_profissional
          WHERE a.paciente_uuid IN (${placeholdersUuids})
            AND a.status IN ('Agendado', 'Reagendado')
-           AND a.data >= CURDATE()
+           AND a.data >= ?
          ORDER BY a.data_hora_agendamento ASC, a.id_agendamento ASC`,
-        uuidsTransbordo
+        [...uuidsTransbordo, obterDataClinicaISO()]
       );
       for (const row of proxRows) {
         const u = String(row.paciente_uuid || '');
@@ -333,11 +323,9 @@ router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFun
     `, paramsCom);
 
     const [totaisComRows] = await pool.query<RowDataPacket[]>(`
-      SELECT COUNT(*) AS total,
-             SUM(estado = 'ENTREGUE') AS entregues,
-             SUM(estado = 'SUBMETIDA') AS submetidas,
-             SUM(estado = 'FALHA') AS falhas
+      SELECT estado, COUNT(*) AS quantidade
       FROM comunicacao_agendamento
+      GROUP BY estado
     `);
 
     const [avaliacoesRecentes] = await pool.query<RowDataPacket[]>(`
@@ -358,7 +346,19 @@ router.get('/whatsapp/painel', async (req: Request, res: Response, next: NextFun
       LIMIT 10
     `);
 
-    const totaisCom = totaisComRows[0] || {};
+    const contagemPorEstado = new Map<string, number>();
+    let totalComunicacoes = 0;
+    for (const row of totaisComRows) {
+      const qtd = Number(row.quantidade || 0);
+      contagemPorEstado.set(String(row.estado || ''), qtd);
+      totalComunicacoes += qtd;
+    }
+    const totaisCom = {
+      total: totalComunicacoes,
+      entregues: contagemPorEstado.get('ENTREGUE') ?? 0,
+      submetidas: contagemPorEstado.get('SUBMETIDA') ?? 0,
+      falhas: contagemPorEstado.get('FALHA') ?? 0,
+    };
     const transbordosPendentes = transbordos.filter(t => t.pendente).length;
     const mediaNpsRecente = avaliacoesRecentes.length
       ? Number((avaliacoesRecentes.reduce((acc, item) => acc + Number(item.nota_nps), 0) / avaliacoesRecentes.length).toFixed(1))

@@ -1,17 +1,26 @@
-import { lazy, Suspense, useEffect, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { startClinicUpdates } from './services/clinicUpdates';
 import { eventoSessao } from './api';
 import { buscarSessao, encerrarSessao, type UsuarioSessao } from './services/auth';
+import { limparTodosRascunhosProntuario } from './utils/rascunhoProntuario';
 import TelaLogin from './components/TelaLogin';
 import TelaPrimeiroAcesso from './components/TelaPrimeiroAcesso';
+import TelaAcaoEmail from './components/TelaAcaoEmail';
+import TelaEsqueciSenha from './components/TelaEsqueciSenha';
 
 const Agenda = lazy(() => import('./components/DashboardDemo'));
 
 const ROTA_PRIMEIRO_ACESSO = '/primeiro-acesso';
+const ROTA_ESQUECI_SENHA = '/esqueci-senha';
+const ROTAS_ACAO_EMAIL = new Set(['/ativar-conta', '/redefinir-senha', '/confirmar-email']);
 
 const titulos: Record<string, string> = {
   '/login': 'Login',
   [ROTA_PRIMEIRO_ACESSO]: 'Primeiro Acesso',
+  [ROTA_ESQUECI_SENHA]: 'Recuperar Acesso',
+  '/ativar-conta': 'Ativar Conta',
+  '/redefinir-senha': 'Redefinir Senha',
+  '/confirmar-email': 'Confirmar E-mail',
   '/inicio': 'Início',
   '/agendamentos': 'Agendamentos',
   '/pacientes': 'Pacientes',
@@ -41,14 +50,16 @@ function rotaPermitida(rota: string, usuario: UsuarioSessao) {
 }
 
 function restaurarDestino(usuario: UsuarioSessao) {
+  const atual = rotaAtual();
+  if (ROTAS_ACAO_EMAIL.has(atual)) return;
   if (precisaTrocarSenha(usuario)) {
-    if (rotaAtual() !== ROTA_PRIMEIRO_ACESSO) {
+    if (atual !== ROTA_PRIMEIRO_ACESSO) {
       window.history.replaceState(null, '', ROTA_PRIMEIRO_ACESSO);
       window.dispatchEvent(new Event('popstate'));
     }
     return;
   }
-  if (rotaAtual() !== '/login') return;
+  if (atual !== '/login' && atual !== ROTA_ESQUECI_SENHA) return;
   const pendente = window.history.state?.ikigaiDestino as { rota?: unknown; busca?: unknown } | undefined;
   const destinoPermitido = typeof pendente?.rota === 'string' && rotasProtegidas.has(pendente.rota) &&
     rotaPermitida(pendente.rota, usuario) && typeof pendente.busca === 'string' &&
@@ -58,10 +69,15 @@ function restaurarDestino(usuario: UsuarioSessao) {
 }
 
 function destino(usuario: UsuarioSessao | null) {
-  if (!usuario) return '/login';
-  if (precisaTrocarSenha(usuario)) return ROTA_PRIMEIRO_ACESSO;
   const rota = rotaAtual();
-  return ['/', '/login', '/acesso', ROTA_PRIMEIRO_ACESSO].includes(rota) ? rotaPadrao(usuario) : rota;
+  if (ROTAS_ACAO_EMAIL.has(rota)) return rota;
+  if (!usuario) {
+    return rota === ROTA_ESQUECI_SENHA ? ROTA_ESQUECI_SENHA : '/login';
+  }
+  if (precisaTrocarSenha(usuario)) return ROTA_PRIMEIRO_ACESSO;
+  return ['/', '/login', '/acesso', ROTA_PRIMEIRO_ACESSO, ROTA_ESQUECI_SENHA].includes(rota)
+    ? rotaPadrao(usuario)
+    : rota;
 }
 
 function observarEndereco(atualizar: () => void) {
@@ -81,8 +97,16 @@ function navegar(endereco: string) {
 
 export default function App() {
   const [usuario, setUsuario] = useState<UsuarioSessao | null | undefined>(undefined);
+  const usuarioRef = useRef<UsuarioSessao | null | undefined>(undefined);
   const [erro, setErro] = useState('');
+  const [avisoLogin, setAvisoLogin] = useState<string | null>(null);
+  const [avisoSessaoExpirada, setAvisoSessaoExpirada] = useState<string | null>(null);
   const endereco = useSyncExternalStore(observarEndereco, enderecoAtual);
+
+  useEffect(() => {
+    usuarioRef.current = usuario;
+  }, [usuario]);
+
   useEffect(() => {
     let versao = 0;
     const consultar = async () => {
@@ -90,35 +114,70 @@ export default function App() {
       try {
         const sessao = await buscarSessao();
         if (atual === versao) {
-          if (sessao) restaurarDestino(sessao);
-          setUsuario(anterior => anterior?.id === sessao?.id && anterior?.perfil === sessao?.perfil &&
-            anterior?.nome === sessao?.nome && anterior?.email === sessao?.email &&
-            anterior?.login === sessao?.login &&
-            (anterior?.primeiro_acesso ?? anterior?.precisa_trocar_senha) === (sessao?.primeiro_acesso ?? sessao?.precisa_trocar_senha) &&
-            anterior?.profissional_id === sessao?.profissional_id && anterior?.profissional_nome === sessao?.profissional_nome &&
-            anterior?.profissional_especialidade === sessao?.profissional_especialidade && anterior !== undefined ? anterior : sessao);
+          const anterior = usuarioRef.current;
+          if (!sessao && anterior) {
+            limparTodosRascunhosProntuario();
+            setAvisoLogin(null);
+            setAvisoSessaoExpirada('Sua sessão expirou. Faça login novamente para continuar.');
+          } else if (sessao && anterior && anterior.id !== sessao.id) {
+            limparTodosRascunhosProntuario();
+          }
+          if (sessao) {
+            setAvisoSessaoExpirada(null);
+            restaurarDestino(sessao);
+          }
+          setUsuario(prev =>
+            prev?.id === sessao?.id && prev?.perfil === sessao?.perfil &&
+            prev?.nome === sessao?.nome && prev?.email === sessao?.email &&
+            prev?.login === sessao?.login &&
+            (prev?.primeiro_acesso ?? prev?.precisa_trocar_senha) === (sessao?.primeiro_acesso ?? sessao?.precisa_trocar_senha) &&
+            prev?.profissional_id === sessao?.profissional_id && prev?.profissional_nome === sessao?.profissional_nome &&
+            prev?.profissional_especialidade === sessao?.profissional_especialidade && prev !== undefined ? prev : sessao
+          );
           setErro('');
         }
       } catch {
         if (atual === versao) setErro('Não foi possível verificar sua sessão. Verifique a conexão e tente novamente.');
       }
     };
+    let ultimoFocusCheck = 0;
+    const aoFocarJanela = () => {
+      const agora = Date.now();
+      if (agora - ultimoFocusCheck < 15_000) return;
+      ultimoFocusCheck = agora;
+      void consultar();
+    };
+    const aoReconectar = () => {
+      setErro('');
+      void consultar();
+    };
     void consultar();
     window.addEventListener(eventoSessao, consultar);
-    window.addEventListener('focus', consultar);
+    window.addEventListener('focus', aoFocarJanela);
+    window.addEventListener('online', aoReconectar);
     return () => {
       ++versao;
       window.removeEventListener(eventoSessao, consultar);
-      window.removeEventListener('focus', consultar);
+      window.removeEventListener('focus', aoFocarJanela);
+      window.removeEventListener('online', aoReconectar);
     };
   }, []);
+
   const pendenteTrocaSenha = precisaTrocarSenha(usuario);
-  useEffect(() => {
-    if (usuario && !pendenteTrocaSenha) return startClinicUpdates();
-  }, [usuario, pendenteTrocaSenha]);
   const rota = usuario === undefined ? '' : destino(usuario);
+  const emAcaoEmail = ROTAS_ACAO_EMAIL.has(rota);
+  const sseAtivo = Boolean(usuario && !pendenteTrocaSenha && !emAcaoEmail);
+
+  useEffect(() => {
+    if (sseAtivo) return startClinicUpdates();
+  }, [sseAtivo]);
+
   useEffect(() => {
     if (!rota) return;
+    if (ROTAS_ACAO_EMAIL.has(rota)) {
+      document.title = (titulos[rota] || 'Clínica Ikigai') + ' | Clínica Ikigai';
+      return;
+    }
     if (rota === '/login' && rotaAtual() !== '/login') {
       const anterior = rotaAtual();
       const estado = rotasProtegidas.has(anterior) ? { ikigaiDestino: { rota: anterior, busca: window.location.search } } : null;
@@ -129,6 +188,7 @@ export default function App() {
     }
     document.title = (titulos[rota] || 'Página não encontrada') + ' | Clínica Ikigai';
   }, [rota, endereco]);
+
   async function sair() {
     try {
       await encerrarSessao();
@@ -137,8 +197,11 @@ export default function App() {
       setErro('');
     } catch {
       setErro('Não foi possível confirmar a saída. Tente novamente.');
+    } finally {
+      limparTodosRascunhosProntuario();
     }
   }
+
   if (usuario === undefined) {
     return (
       <main className="min-h-screen bg-light-gray flex flex-col items-center justify-center p-8 text-center gap-4">
@@ -155,10 +218,67 @@ export default function App() {
       </main>
     );
   }
-  if (!usuario) return <TelaLogin onLoginSuccess={sessao => {
-    restaurarDestino(sessao);
-    setUsuario(sessao);
-  }} />;
+
+  if (emAcaoEmail) {
+    return (
+      <TelaAcaoEmail
+        rota={rota}
+        usuarioLogado={usuario}
+        onContaAtivada={sessao => {
+          limparTodosRascunhosProntuario();
+          setAvisoLogin(null);
+          window.history.replaceState(null, '', rotaPadrao(sessao));
+          window.dispatchEvent(new Event('popstate'));
+          setUsuario(sessao);
+        }}
+        onIrParaLogin={mensagemSucesso => {
+          if (!mensagemSucesso && usuario) {
+            window.history.replaceState(null, '', rotaPadrao(usuario));
+            window.dispatchEvent(new Event('popstate'));
+            return;
+          }
+          limparTodosRascunhosProntuario();
+          if (usuario) {
+            void encerrarSessao().catch(() => {});
+          }
+          setAvisoLogin(mensagemSucesso || null);
+          window.history.replaceState(null, '', '/login');
+          window.dispatchEvent(new Event('popstate'));
+          setUsuario(null);
+        }}
+      />
+    );
+  }
+
+  if (!usuario) {
+    if (rota === ROTA_ESQUECI_SENHA) {
+      return (
+        <TelaEsqueciSenha
+          onVoltarLogin={() => {
+            navegar('/login');
+          }}
+        />
+      );
+    }
+    return (
+      <TelaLogin
+        avisoSucesso={avisoLogin}
+        avisoAlerta={avisoSessaoExpirada}
+        onEsqueciSenha={() => {
+          setAvisoLogin(null);
+          setAvisoSessaoExpirada(null);
+          navegar(ROTA_ESQUECI_SENHA);
+        }}
+        onLoginSuccess={sessao => {
+          setAvisoLogin(null);
+          setAvisoSessaoExpirada(null);
+          restaurarDestino(sessao);
+          setUsuario(sessao);
+        }}
+      />
+    );
+  }
+
   if (rota === ROTA_PRIMEIRO_ACESSO && pendenteTrocaSenha) {
     return (
       <TelaPrimeiroAcesso
@@ -172,6 +292,7 @@ export default function App() {
       />
     );
   }
+
   const restrito = !rotaPermitida(rota, usuario);
   return <div className="min-h-screen bg-light-gray font-sans text-dark">
     {erro && <p role="alert" className="p-3 bg-red-50 text-red-800">{erro}</p>}

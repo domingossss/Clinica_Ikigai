@@ -2,39 +2,68 @@ import { apiFetch, lerJsonSeguro } from '../api';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Chart from 'chart.js/auto';
 import './styles.css';
-import { initDashboard } from './app.js';
+import { initDashboard, type DadosPainelIndicadores, type EstadoNavegacaoIndicadores } from './app';
 import { useClinicUpdates } from '../services/clinicUpdates';
 
 
 export default function IndicadoresDashboard() {
   const containerRef = useRef<HTMLDivElement>(null);
   const consultaRef = useRef<AbortController | null>(null);
-  const [dashboardData, setDashboardData] = useState<Record<string, unknown> | null>(null);
+  const navStateRef = useRef<EstadoNavegacaoIndicadores>({ pan: null, cur: null, CMo: null, TR_TYPE: 'doughnut' });
+  const dadosPendentesRef = useRef<DadosPainelIndicadores | null>(null);
+  const pesquisaAlteradaRef = useRef(false);
+  const diasCarregadosRef = useRef<number>(365);
+  const [dashboardData, setDashboardData] = useState<DadosPainelIndicadores | null>(null);
   const [loading, setLoading] = useState(true);
   const [atualizando, setAtualizando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
+  const [avisoAtualizacao, setAvisoAtualizacao] = useState<string | null>(null);
 
-  // 1. Busca dados da API (inicial + atualização em tempo real via SSE)
-  const carregarDados = useCallback(async (silencioso = false) => {
+  const usuarioEditandoPesquisa = (alvo?: EventTarget | null) => {
+    if (!document.querySelector('#patient-survey')) {
+      pesquisaAlteradaRef.current = false;
+      return false;
+    }
+    if (pesquisaAlteradaRef.current) return true;
+    const refEl = alvo instanceof Node ? alvo : document.activeElement;
+    return Boolean(refEl instanceof Element && refEl.closest('#patient-survey'));
+  };
+
+  // 1. Busca dados da API (inicial 365 dias + expansão sob demanda para 730 dias + SSE)
+  const carregarDados = useCallback(async (silencioso = false, dias?: number) => {
+    const janelaSolicitada = Math.max(dias ?? diasCarregadosRef.current, diasCarregadosRef.current);
     consultaRef.current?.abort();
     const controller = new AbortController();
     consultaRef.current = controller;
     if (silencioso) setAtualizando(true);
+    else setErro(null);
 
     try {
-      const response = await apiFetch('/api/dashboard/dados-painel', { signal: controller.signal });
-      const data = await lerJsonSeguro<Record<string, unknown>>(response);
+      const response = await apiFetch(`/api/dashboard/dados-painel?dias=${janelaSolicitada}`, { signal: controller.signal });
+      const data = await lerJsonSeguro<DadosPainelIndicadores>(response);
       if (controller.signal.aborted) return;
       if (!response.ok || !data) {
         throw new Error('Não foi possível obter os indicadores da clínica no momento.');
       }
-      setDashboardData(data);
+      diasCarregadosRef.current = janelaSolicitada;
+      if (silencioso && usuarioEditandoPesquisa()) {
+        dadosPendentesRef.current = data;
+      } else {
+        dadosPendentesRef.current = null;
+        setDashboardData(data);
+      }
       setErro(null);
+      setAvisoAtualizacao(null);
       setLoading(false);
     } catch (err) {
       if (controller.signal.aborted) return;
       console.error('[Dashboard] Erro na API:', err);
-      setErro(err instanceof Error ? err.message : 'Falha ao conectar com o servidor da clínica.');
+      const mensagem = err instanceof Error ? err.message : 'Falha ao conectar com o servidor da clínica.';
+      if (silencioso) {
+        setAvisoAtualizacao(`Não foi possível atualizar os indicadores em segundo plano: ${mensagem}`);
+      } else {
+        setErro(mensagem);
+      }
       setLoading(false);
     } finally {
       if (!controller.signal.aborted) {
@@ -51,19 +80,71 @@ export default function IndicadoresDashboard() {
     };
   }, [carregarDados]);
 
+  // Preserva respostas da pesquisa de satisfação durante SSE (evita perda em focusout/Tab entre campos)
+  useEffect(() => {
+    const aoInteragirPesquisa = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest('#patient-survey')) {
+        pesquisaAlteradaRef.current = true;
+      }
+    };
+    const aoAlterarJanelaIndicadores = (e: Event) => {
+      if (!(e.target instanceof HTMLSelectElement)) return;
+      if (e.target.id === 'per' && Number(e.target.value) > 180 && diasCarregadosRef.current < 730) {
+        void carregarDados(true, 730);
+      } else if (e.target.id === 'cy') {
+        const anoAtual = new Date().getFullYear();
+        if (Number(e.target.value) < anoAtual && diasCarregadosRef.current < 730) {
+          void carregarDados(true, 730);
+        }
+      }
+    };
+    const aoEnviarPesquisa = (e: Event) => {
+      if (e.target instanceof Element && e.target.id === 'patient-survey') {
+        pesquisaAlteradaRef.current = false;
+        if (dadosPendentesRef.current) {
+          const pendentes = dadosPendentesRef.current;
+          dadosPendentesRef.current = null;
+          window.setTimeout(() => setDashboardData(pendentes), 0);
+        }
+      }
+    };
+    const aoSairDoFormulario = (e: FocusEvent) => {
+      if (pesquisaAlteradaRef.current) return;
+      const proximo = e.relatedTarget;
+      if (proximo instanceof Element && proximo.closest('#patient-survey')) return;
+      if (dadosPendentesRef.current) {
+        const pendentes = dadosPendentesRef.current;
+        dadosPendentesRef.current = null;
+        setDashboardData(pendentes);
+      }
+    };
+    document.addEventListener('input', aoInteragirPesquisa, true);
+    document.addEventListener('change', aoInteragirPesquisa, true);
+    document.addEventListener('change', aoAlterarJanelaIndicadores, true);
+    document.addEventListener('submit', aoEnviarPesquisa, true);
+    document.addEventListener('focusout', aoSairDoFormulario);
+    return () => {
+      document.removeEventListener('input', aoInteragirPesquisa, true);
+      document.removeEventListener('change', aoInteragirPesquisa, true);
+      document.removeEventListener('change', aoAlterarJanelaIndicadores, true);
+      document.removeEventListener('submit', aoEnviarPesquisa, true);
+      document.removeEventListener('focusout', aoSairDoFormulario);
+    };
+  }, [carregarDados]);
+
   useClinicUpdates(
     () => { void carregarDados(true); },
     ['agendamentos', 'pacientes', 'profissionais', 'servicos', 'categorias', 'comunicacoes']
   );
 
-  // 2. Inicializa o dashboard assim que o DOM for montado com os dados
+  // 2. Inicializa o dashboard preservando estado de navegação (pan/cur/CMo)
   useEffect(() => {
     if (!dashboardData || !containerRef.current) return;
 
-    const cleanup = initDashboard(dashboardData, containerRef.current, Chart);
+    const cleanup = initDashboard(dashboardData, containerRef.current, Chart, navStateRef.current);
 
     return () => {
-      if (cleanup) cleanup();
+      cleanup();
     };
   }, [dashboardData]);
 
@@ -76,13 +157,14 @@ export default function IndicadoresDashboard() {
     );
   }
 
-  if (erro) {
+  if (erro && !dashboardData) {
     return (
       <div className="max-w-2xl mx-auto my-12 p-6 bg-red-50 border border-red-200 rounded-2xl text-center">
         <h3 className="text-red-800 font-bold text-lg mb-2">Erro ao carregar Dashboard</h3>
         <p className="text-red-600 text-xs mb-4">{erro}</p>
         <button
-          onClick={() => window.location.reload()}
+          type="button"
+          onClick={() => { setLoading(true); void carregarDados(false); }}
           className="px-4 py-2 bg-primary text-white text-xs font-bold rounded-xl hover:bg-primary-dark transition-all cursor-pointer"
         >
           Tentar novamente
@@ -93,6 +175,18 @@ export default function IndicadoresDashboard() {
 
   return (
     <div ref={containerRef} className="dashboard-wrapper bg-white rounded-2xl shadow-premium border border-gray/10 overflow-hidden">
+      {avisoAtualizacao && (
+        <div role="alert" className="px-6 py-2.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-3 text-xs text-amber-900">
+          <span className="font-medium">{avisoAtualizacao}</span>
+          <button
+            type="button"
+            onClick={() => void carregarDados(true)}
+            className="px-3 py-1 rounded-lg bg-amber-200/70 hover:bg-amber-200 font-bold text-amber-950 cursor-pointer shrink-0"
+          >
+            Tentar novamente
+          </button>
+        </div>
+      )}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-6 py-4 border-b border-gray/10 bg-light-gray/30">
         <div>
           <h2 className="text-base font-bold text-dark flex items-center gap-2">

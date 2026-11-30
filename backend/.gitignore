@@ -10,6 +10,12 @@ dist/
 whatsapp-session/
 auth_info_baileys/
 
+# === Backups e dumps SQL ===
+backups/
+*.sql
+*.sql.enc
+*.partial
+
 # === Logs ===
 logs/
 *.log

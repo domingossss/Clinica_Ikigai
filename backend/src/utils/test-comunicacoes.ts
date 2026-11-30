@@ -32,7 +32,7 @@ export async function runComunicacaoTests() {
         const [profissional] = await pool.query<ResultSetHeader>('INSERT INTO profissional (nome) VALUES (?)', ['Profissional fictício de comunicação']);
         profissionalId = profissional.insertId;
       }
-      await pool.query('INSERT INTO usuario (nome,email,senha_hash,perfil,id_profissional) VALUES (?,?,?,?,?)',
+      await pool.query('INSERT INTO usuario (nome,email,email_verificado,senha_hash,perfil,id_profissional) VALUES (?,?,1,?,?,?)',
         ['Teste comunicação', email, await gerarHashSenha(senha), perfil, profissionalId]);
       const login = await fetch(url + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, senha }) });
       if (!login.ok) throw new Error('Falha no login de comunicação (' + login.status + ')');

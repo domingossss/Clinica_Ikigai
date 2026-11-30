@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
 import pool from '../config/database.js';
+import { obterDataClinicaISO } from '../utils/validation.js';
 
 interface EspecialidadeIndicadores extends RowDataPacket {
   id_especialidade: number;
@@ -33,10 +34,12 @@ interface ConversaIndicadores extends RowDataPacket {
 }
 
 export class DashboardController {
-  public async getDadosPainel(_req: Request, res: Response, next: NextFunction): Promise<void> {
+  public async getDadosPainel(req: Request, res: Response, next: NextFunction): Promise<void> {
     try {
-      const [hoje] = await pool.query<(RowDataPacket & { data: string })[]>("SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS data");
-      const referencia = hoje[0].data;
+      const referencia = obterDataClinicaISO();
+      const diasSolicitados = Number(req.query.dias);
+      const janelaDias = Number.isInteger(diasSolicitados) && diasSolicitados >= 1 && diasSolicitados <= 730 ? diasSolicitados : 730;
+      const intervaloSub = janelaDias - 1;
       const [[especialidades], [agendamentos], [capacidade], [conversas]] = await Promise.all([
         pool.query<EspecialidadeIndicadores[]>(
           'SELECT e.id_especialidade, e.nome, COALESCE(AVG(p.preco), 0) AS preco_base FROM especialidade e LEFT JOIN procedimento p ON p.id_especialidade = e.id_especialidade GROUP BY e.id_especialidade, e.nome ORDER BY e.id_especialidade'
@@ -47,7 +50,10 @@ export class DashboardController {
             CASE WHEN a.status IN ('Realizado', 'Concluído') THEN 'R'
                  WHEN a.status = 'Cancelado' THEN 'C' WHEN a.status = 'No_Show' THEN 'N'
                  WHEN a.status = 'Reagendado' THEN 'M' ELSE 'A' END AS s,
-            IF(reag.id_agendamento IS NOT NULL, 1, 0) AS reagendado,
+            IF(EXISTS (
+              SELECT 1 FROM historico_status_agendamento h
+              WHERE h.id_agendamento = a.id_agendamento AND h.status_novo = 'Reagendado'
+            ), 1, 0) AS reagendado,
             (a.data_hora_inicio_atendimento IS NOT NULL OR a.minutos_atraso > 0) AS atraso_registrado, a.minutos_atraso AS dl, a.valor_cobrado AS pr, av.nota_nps AS nt,
             CASE WHEN pac.data_nascimento IS NULL THEN -1
                  WHEN TIMESTAMPDIFF(YEAR, pac.data_nascimento, a.data) < 18 THEN 0
@@ -61,17 +67,12 @@ export class DashboardController {
            JOIN procedimento pr ON pr.id_procedimento = a.id_procedimento
            JOIN paciente pac ON pac.uuid = a.paciente_uuid
            LEFT JOIN avaliacao_atendimento av ON av.id_agendamento = a.id_agendamento
-           LEFT JOIN (
-             SELECT DISTINCT id_agendamento
-             FROM historico_status_agendamento
-             WHERE status_novo = 'Reagendado'
-           ) reag ON reag.id_agendamento = a.id_agendamento
-           WHERE a.data BETWEEN DATE_SUB(?, INTERVAL 729 DAY) AND ?
-           ORDER BY a.data DESC, a.horario_inicio DESC`, [referencia, referencia, referencia]
+           WHERE a.data BETWEEN DATE_SUB(?, INTERVAL ? DAY) AND ?
+           ORDER BY a.data DESC, a.horario_inicio DESC`, [referencia, referencia, intervaloSub, referencia]
         ),
         pool.query<CapacidadeIndicadores[]>(
-          'SELECT DATEDIFF(?, data) AS d, especialidade, minutos FROM agenda_capacidade_snapshot WHERE data BETWEEN DATE_SUB(?, INTERVAL 729 DAY) AND ?',
-          [referencia, referencia, referencia]
+          'SELECT DATEDIFF(?, data) AS d, especialidade, minutos FROM agenda_capacidade_snapshot WHERE data BETWEEN DATE_SUB(?, INTERVAL ? DAY) AND ?',
+          [referencia, referencia, intervaloSub, referencia]
         ),
         pool.query<ConversaIndicadores[]>(
           `SELECT DATEDIFF(?, DATE(data_hora_inicio)) AS d, COUNT(*) AS iniciadas,
@@ -79,9 +80,9 @@ export class DashboardController {
             SUM(status_sessao IN ('Agendamento_Concluido', 'Duvida_Resolvida') AND escalonado_humano = 0) AS resolvidas,
             SUM(status_sessao = 'Abandonada') AS abandonadas
            FROM sessao_chatbot
-           WHERE data_hora_inicio >= DATE_SUB(?, INTERVAL 729 DAY)
+           WHERE data_hora_inicio >= DATE_SUB(?, INTERVAL ? DAY)
              AND data_hora_inicio < DATE_ADD(?, INTERVAL 1 DAY)
-           GROUP BY d`, [referencia, referencia, referencia]
+           GROUP BY d`, [referencia, referencia, intervaloSub, referencia]
         ),
       ]);
       const indices = new Map<number, number>(especialidades.map((e, i) => [e.id_especialidade, i]));

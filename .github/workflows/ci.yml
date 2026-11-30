@@ -1,0 +1,37 @@
+name: CI — Clínica Ikigai
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  qualidade-e-testes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci --ignore-scripts
+
+      - name: Lint (frontend + backend)
+        run: npm run lint
+
+      - name: Build (frontend + backend)
+        run: npm run build
+
+      - name: Testes unitários do frontend
+        run: npm run test --workspace frontend
+
+      - name: Testes automatizados do WhatsApp (simulação + Baileys + etapas 2 e 3)
+        run: npm run test:whatsapp --workspace backend
+
+      - name: Auditoria de vulnerabilidades (npm audit)
+        run: npm audit --audit-level=moderate

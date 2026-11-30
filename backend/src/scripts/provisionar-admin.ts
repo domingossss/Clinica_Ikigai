@@ -1,13 +1,21 @@
 ﻿import pool from '../config/database.js';
 import type { RowDataPacket } from 'mysql2';
 import { gerarHashSenha } from '../middleware/auth.js';
+import { validarSintaxeEmail } from '../services/validacaoEmail.js';
+import { validarForcaSenha } from '../services/validacaoSenha.js';
 
 async function provisionar() {
-  const email = process.env.ADMIN_INITIAL_EMAIL?.trim().toLowerCase();
+  const emailValidado = validarSintaxeEmail(process.env.ADMIN_INITIAL_EMAIL, {
+    permitirDominiosTeste: process.env.NODE_ENV === 'test',
+  });
   const senha = process.env.ADMIN_INITIAL_PASSWORD;
-  if (!email || email.length > 150 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !senha || senha.length < 12) {
-    throw new Error('Defina ADMIN_INITIAL_EMAIL e ADMIN_INITIAL_PASSWORD (mínimo de 12 caracteres) para provisionar o primeiro administrador.');
+  const senhaValidada = validarForcaSenha(senha, { minimo: 12 });
+  if (!emailValidado.valido || !emailValidado.email || !senha || !senhaValidada.valido) {
+    throw new Error(
+      'Defina ADMIN_INITIAL_EMAIL (e-mail válido) e ADMIN_INITIAL_PASSWORD (mínimo de 12 caracteres com maiúscula, minúscula, número e caractere especial) para provisionar o primeiro administrador.'
+    );
   }
+  const email = emailValidado.email;
   const conexao = await pool.getConnection();
   try {
     const [bloqueio] = await conexao.query<RowDataPacket[]>(
@@ -17,7 +25,7 @@ async function provisionar() {
     const [existentes] = await conexao.query<RowDataPacket[]>('SELECT 1 FROM usuario LIMIT 1');
     if (existentes.length) throw new Error('O banco já possui usuários. Gerencie as contas pela aplicação.');
     await conexao.query(
-      "INSERT INTO usuario (nome, email, senha_hash, perfil, ativo) VALUES (?, ?, ?, 'ADMIN', 1)",
+      "INSERT INTO usuario (nome, email, email_verificado, email_verificado_em, senha_hash, perfil, ativo) VALUES (?, ?, 1, UTC_TIMESTAMP(), ?, 'ADMIN', 1)",
       ['Administrador Ikigai', email, await gerarHashSenha(senha)]
     );
     console.log('Primeiro administrador criado.');

@@ -45,8 +45,17 @@ export function startClinicUpdates(): () => void {
       if (Array.isArray(change.recursos)) avisar(change);
     } catch { /* Um aviso inválido não modifica os dados da tela. */ }
   };
-  const sincronizar = () => avisar({ recursos: [] });
-  const visibilidade = () => { if (document.visibilityState === 'visible') sincronizar(); };
+  let ultimaSincronizacaoFocoMs = 0;
+  const COOLDOWN_FOCO_MS = 15_000;
+  const sincronizar = (forcar = false) => {
+    const agora = Date.now();
+    if (!forcar && agora - ultimaSincronizacaoFocoMs < COOLDOWN_FOCO_MS) return;
+    ultimaSincronizacaoFocoMs = agora;
+    avisar({ recursos: [] });
+  };
+  const aoFocar = () => sincronizar(false);
+  const aoReconectar = () => sincronizar(true);
+  const visibilidade = () => { if (document.visibilityState === 'visible') sincronizar(false); };
   const conectar = () => {
     if (stopped) return;
     source = new EventSource(apiUrl('/api/eventos'), { withCredentials: true });
@@ -54,8 +63,6 @@ export function startClinicUpdates(): () => void {
     source.addEventListener('alteracao', receber);
     source.onerror = () => {
       if (!stopped) window.dispatchEvent(new Event(eventoSessao));
-      // O navegador retoma quedas normais. Após uma resposta HTTP temporária que
-      // encerre o EventSource (por exemplo durante a inicialização da API), reabre o fluxo.
       if (!stopped && source.readyState === EventSource.CLOSED && reconnect === undefined) {
         source.close();
         reconnect = setTimeout(() => { reconnect = undefined; conectar(); }, 3000);
@@ -63,8 +70,8 @@ export function startClinicUpdates(): () => void {
     };
   };
   conectar();
-  window.addEventListener('online', sincronizar);
-  window.addEventListener('focus', sincronizar);
+  window.addEventListener('online', aoReconectar);
+  window.addEventListener('focus', aoFocar);
   document.addEventListener('visibilitychange', visibilidade);
   return () => {
     stopped = true;
@@ -73,8 +80,8 @@ export function startClinicUpdates(): () => void {
     source.removeEventListener('pronto', receber);
     source.removeEventListener('alteracao', receber);
     if (timer !== undefined) clearTimeout(timer);
-    window.removeEventListener('online', sincronizar);
-    window.removeEventListener('focus', sincronizar);
+    window.removeEventListener('online', aoReconectar);
+    window.removeEventListener('focus', aoFocar);
     document.removeEventListener('visibilitychange', visibilidade);
   };
 }

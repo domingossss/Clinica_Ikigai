@@ -5,9 +5,10 @@
   "main": "dist/server.js",
   "type": "module",
   "scripts": {
-    "build": "tsc",
-    "start": "node dist/server.js",
-    "dev": "tsc && concurrently --kill-others \"tsc --watch --preserveWatchOutput\" \"node --watch dist/server.js\"",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
+    "lint": "eslint src",
+    "start": "node dist/server.js --production",
+    "dev": "tsc && concurrently --kill-others \"tsc --watch --preserveWatchOutput\" \"node --watch dist/server.js --dev\"",
     "test": "tsc && node dist/utils/test-runner.js && node --test dist/utils/test-whatsapp-simulation.js dist/utils/test-whatsapp-baileys.js dist/utils/test-whatsapp-etapa2.js dist/utils/test-whatsapp-etapa3.js",
     "test:whatsapp": "tsc && node --test dist/utils/test-whatsapp-simulation.js dist/utils/test-whatsapp-baileys.js dist/utils/test-whatsapp-etapa2.js dist/utils/test-whatsapp-etapa3.js",
     "test:whatsapp:baileys": "tsc && node --test dist/utils/test-whatsapp-baileys.js",
@@ -15,6 +16,7 @@
     "test:whatsapp:etapa3": "tsc && node --test dist/utils/test-whatsapp-etapa3.js",
     "whatsapp:baileys": "tsc && node dist/utils/run-whatsapp-baileys.js",
     "admin:provisionar": "tsc && node dist/scripts/provisionar-admin.js",
+    "email:testar": "tsc && node dist/scripts/testar-email.js",
     "db:migrate": "tsc && node dist/scripts/migrate.js",
     "db:backup": "tsc && node dist/scripts/backup.js",
     "db:seed:apresentacao": "tsc && node dist/scripts/seed-apresentacao.js"
@@ -27,12 +29,14 @@
     "express-rate-limit": "^8.7.0",
     "helmet": "^8.3.0",
     "mysql2": "^3.12.0",
+    "nodemailer": "^10.6.1",
     "qrcode-terminal": "0.12.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/node": "^22.13.1",
+    "@types/nodemailer": "^8.0.2",
     "@types/qrcode-terminal": "0.12.2",
     "typescript": "^5.7.3"
   },

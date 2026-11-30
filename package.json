@@ -19,8 +19,9 @@
     "test:whatsapp:baileys": "npm run test:whatsapp:baileys --workspace backend",
     "test:whatsapp:etapa2": "npm run test:whatsapp:etapa2 --workspace backend",
     "whatsapp:baileys": "npm run whatsapp:baileys --workspace backend",
-    "lint": "npm run lint --workspace frontend",
+    "lint": "npm run lint --workspace frontend && npm run lint --workspace backend",
     "admin:provisionar": "npm run admin:provisionar --workspace backend",
+    "email:testar": "npm run email:testar --workspace backend",
     "db:migrate": "npm run db:migrate --workspace backend",
     "db:backup": "npm run db:backup --workspace backend",
     "db:seed:apresentacao": "npm run db:seed:apresentacao --workspace backend"

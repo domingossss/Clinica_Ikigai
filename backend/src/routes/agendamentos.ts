@@ -1,8 +1,9 @@
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { carregarJanelasAgenda, obterJanelasAgenda } from '../services/janelasAgenda.js';
 import servicosRouter from './servicos.js';
 import pacientesRouter from './pacientes.js';
 import profissionaisRouter from './profissionais.js';
-import { idPositivo, responderFalha, validarDataHora } from './validacaoAgenda.js';
+import { extrairCodigoErroSql, idPositivo, responderFalha, validarDataHora } from './validacaoAgenda.js';
 import { gravarHistorico, motivoReservaExcepcional, profissionalDoAgendamento, reservaExcepcionalNaOcorrencia, transacaoAgenda, validarReserva, verificarAgendaAposConfiguracao } from '../services/reservasAgenda.js';
 import { Router, Request, Response } from 'express';
 import {
@@ -13,6 +14,7 @@ import {
   validarExcecaoDisponibilidade,
   converterHorarioParaMinutos,
   converterMinutosParaHorario,
+  obterDataClinicaISO,
 } from '../utils/validation.js';
 import pool, { ErroOperacao } from '../config/database.js';
 import {
@@ -105,12 +107,76 @@ router.get('/agenda/pacientes', async (req,res,next) => {
     res.json({dados});
   } catch(e) { next(e); }
 });
+interface AgendamentoGradeRow extends RowDataPacket {
+  id: number;
+  profissional_id: number;
+  profissional_nome: string;
+  data: string;
+  horario_inicio: string;
+  horario_fim: string;
+  status: string;
+  exige_validacao_chegada?: number;
+  paciente_id?: string | null;
+  paciente_nome?: string;
+  paciente_whatsapp?: string | null;
+  servico_id?: number | null;
+  servico_nome?: string;
+  duracao_minutos?: number | null;
+  preco?: number | string | null;
+}
+interface BloqueioGradeRow extends RowDataPacket {
+  id: number;
+  profissional_id: number;
+  data: string;
+  horario_inicio: string;
+  horario_fim: string;
+  motivo: string;
+  profissional_nome?: string;
+  criado_em?: string;
+}
+interface AgendamentoLockRow extends RowDataPacket {
+  id_agendamento: number;
+  id_profissional: number;
+  id_procedimento: number;
+  paciente_uuid: string;
+  data: string;
+  horario_inicio: string;
+  status: string;
+  checkin_recepcao: number;
+  excepcional?: number;
+}
+interface JornadaRow extends RowDataPacket {
+  id_jornada?: number;
+  id_profissional: number;
+  dia_semana: number;
+  ativo: number;
+  horario_inicio: string;
+  horario_fim: string;
+  intervalo_inicio: string | null;
+  intervalo_fim: string | null;
+}
+
+function responderErroAgenda(res: Response, error: unknown, contexto: string, mensagemInterna: string) {
+  if (error instanceof ErroOperacao) return responderFalha(res, error);
+  const codigo = extrairCodigoErroSql(error);
+  if (codigo === 'ER_ROW_IS_REFERENCED_2') {
+    return res.status(409).json({ sucesso: false, erro: 'Registro com vínculos ou histórico não pode ser excluído.' });
+  }
+  if (codigo === 'ER_DUP_ENTRY') {
+    return res.status(409).json({ sucesso: false, erro: 'Já existe um cadastro com esses dados.' });
+  }
+  const temporario = ['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT', 'ECONNREFUSED', 'ER_ACCESS_DENIED_ERROR', 'ETIMEDOUT', 'PROTOCOL_CONNECTION_LOST'].includes(codigo || '');
+  if (temporario) return responderFalha(res, error);
+  registrarErro(contexto, error);
+  return res.status(500).json({ sucesso: false, erro: mensagemInterna });
+}
+
 router.get('/janelas', async (req, res) => {
   try {
     validarDataHora(req.query.data, '08:00');
     const data = String(req.query.data);
     const inicio = req.query.periodo === 'semana' ? calcularIntervaloSemana(data).dataInicio : data;
-    const [profs] = await pool.query<any[]>('SELECT id_profissional FROM profissional WHERE ativo = 1');
+    const [profs] = await pool.query<RowDataPacket[]>('SELECT id_profissional FROM profissional WHERE ativo = 1');
     const ids = profs.map(p => Number(p.id_profissional));
     const quantidade = req.query.periodo === 'semana' ? 7 : 1;
     const datas = Array.from({ length: quantidade }, (_, deslocamento) => {
@@ -123,7 +189,7 @@ router.get('/janelas', async (req, res) => {
     return res.json({ sucesso:true, dados });
   } catch (erro) { return responderFalha(res, erro); }
 });
-router.get('/disponibilidade', async (req: Request, res: Response): Promise<any> => {
+router.get('/disponibilidade', async (req: Request, res: Response) => {
   try {
     const { data, servico_id, profissional_id } = req.query;
     validarDataHora(data, '08:00');
@@ -131,11 +197,11 @@ router.get('/disponibilidade', async (req: Request, res: Response): Promise<any>
     const servId = idPositivo(servico_id);
 
     // Consulta somente leitura sem FOR UPDATE para evitar contenção de locks no MySQL
-    const [servicos] = await pool.query<any[]>('SELECT duracao_minutos, ativo FROM procedimento WHERE id_procedimento = ?', [servId]);
+    const [servicos] = await pool.query<RowDataPacket[]>('SELECT duracao_minutos, ativo FROM procedimento WHERE id_procedimento = ?', [servId]);
     if (!servicos.length || !servicos[0].ativo) throw new ErroOperacao(400, 'Procedimento inativo ou não cadastrado.');
-    const [profs] = await pool.query<any[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profId]);
+    const [profs] = await pool.query<RowDataPacket[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profId]);
     if (!profs.length) throw new ErroOperacao(404, 'Profissional não encontrado.');
-    const [vinculos] = await pool.query<any[]>(
+    const [vinculos] = await pool.query<RowDataPacket[]>(
       'SELECT duracao_minutos_profissional, ativo_profissional FROM profissional_procedimento WHERE id_profissional = ? AND id_procedimento = ?',
       [profId, servId]
     );
@@ -143,16 +209,16 @@ router.get('/disponibilidade', async (req: Request, res: Response): Promise<any>
       throw new ErroOperacao(400, 'Profissional inativo ou não habilitado.');
     }
     const janelas = await obterJanelasAgenda(pool, profId, data as string, req.usuario?.perfil === 'PROFISSIONAL' && req.query.excepcional === '1');
-    const [agendamentos] = await pool.query<any[]>(
+    const [agendamentos] = await pool.query<RowDataPacket[]>(
       "SELECT a.id_agendamento AS id, TIME_FORMAT(a.horario_inicio, '%H:%i') AS horario_inicio, TIME_FORMAT(a.horario_fim, '%H:%i') AS horario_fim, p.nome AS paciente_nome, s.nome AS servico_nome FROM agendamento a JOIN paciente p ON p.uuid = a.paciente_uuid JOIN procedimento s ON s.id_procedimento = a.id_procedimento WHERE a.id_profissional = ? AND a.data = ? AND a.status <> 'Cancelado'", [profId, data]);
-    const [bloqueios] = await pool.query<any[]>("SELECT id_bloqueio AS id, TIME_FORMAT(horario_inicio, '%H:%i') AS horario_inicio, TIME_FORMAT(horario_fim, '%H:%i') AS horario_fim, motivo FROM bloqueio_agenda WHERE id_profissional = ? AND data = ?", [profId, data]);
+    const [bloqueios] = await pool.query<RowDataPacket[]>("SELECT id_bloqueio AS id, TIME_FORMAT(horario_inicio, '%H:%i') AS horario_inicio, TIME_FORMAT(horario_fim, '%H:%i') AS horario_fim, motivo FROM bloqueio_agenda WHERE id_profissional = ? AND data = ?", [profId, data]);
     const slots: { horario: string; disponivel: boolean }[] = [];
     const duracaoProcedimento = Number(vinculos[0].duracao_minutos_profissional ?? servicos[0].duracao_minutos);
     const duracao = duracaoProcedimento + 15;
     if (!Number.isInteger(duracao) || duracao <= 15) throw new ErroOperacao(400, 'Duração do procedimento inválida.');
     for (const [inicio, fim] of janelas) {
       for (let minuto = inicio; minuto + duracao <= fim; minuto += 30) {
-        const disponivel = ![...agendamentos, ...bloqueios].some(a => minuto < converterHorarioParaMinutos(a.horario_fim) && converterHorarioParaMinutos(a.horario_inicio) < minuto + duracao);
+        const disponivel = ![...agendamentos, ...bloqueios].some(a => minuto < converterHorarioParaMinutos(String(a.horario_fim)) && converterHorarioParaMinutos(String(a.horario_inicio)) < minuto + duracao);
         slots.push({ horario: converterMinutosParaHorario(minuto).slice(0, 5), disponivel });
       }
     }
@@ -169,7 +235,7 @@ router.get('/disponibilidade', async (req: Request, res: Response): Promise<any>
 // ============================================================================
 // ENDPOINT: POST /api/agendamentos (Criar agendamento dinâmico)
 // ============================================================================
-router.post('/agendamentos', async (req: Request, res: Response): Promise<any> => {
+router.post('/agendamentos', async (req: Request, res: Response) => {
   try {
     const excepcional = req.usuario?.perfil === 'PROFISSIONAL';
     if (excepcional && req.body.confirmarFechamento !== true) throw new ErroOperacao(403, 'Confirme a reserva em dia fechado.');
@@ -183,13 +249,13 @@ router.post('/agendamentos', async (req: Request, res: Response): Promise<any> =
     const servico_id = idPositivo(req.body.servico_id);
     const dados = await transacaoAgenda([profissional_id], async conexao => {
       const reserva = await validarReserva(conexao, profissional_id, servico_id, data, horario_inicio, 0, excepcional);
-      const [pacientes] = await conexao.query<any[]>('SELECT id_paciente, uuid FROM paciente WHERE uuid = ? FOR UPDATE', [paciente_id]);
+      const [pacientes] = await conexao.query<RowDataPacket[]>('SELECT id_paciente, uuid FROM paciente WHERE uuid = ? FOR UPDATE', [paciente_id]);
       if (!pacientes.length) throw new ErroOperacao(404, 'Paciente não cadastrado.');
-      const [ocupado] = await conexao.query<any[]>("SELECT id_agendamento FROM agendamento WHERE paciente_uuid = ? AND data = ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ? FOR UPDATE", [paciente_id, data, horario_inicio, reserva.fim]);
+      const [ocupado] = await conexao.query<RowDataPacket[]>("SELECT id_agendamento FROM agendamento WHERE paciente_uuid = ? AND data = ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ? FOR UPDATE", [paciente_id, data, horario_inicio, reserva.fim]);
       if (ocupado.length) throw new ErroOperacao(409, 'Paciente já possui atendimento neste horário.');
-      const [resultado]: any = await conexao.query(
-        "INSERT INTO agendamento (id_paciente, paciente_uuid, id_profissional, id_procedimento, data, horario_inicio, horario_fim, data_hora_agendamento, valor_cobrado, observacoes, tipo_atendimento, origem, status) VALUES (?, ?, ?, ?, ?, ?, ?, TIMESTAMP(?, ?), ?, ?, ?, 'Humano_Recepcao', 'Agendado')",
-        [pacientes[0].id_paciente, paciente_id, profissional_id, servico_id, data, horario_inicio, reserva.fim, data, horario_inicio, reserva.preco, sanitizarTexto(req.body.observacoes || ''), req.body.tipo_atendimento === 'Retorno' ? 'Retorno' : 'Primeira_Consulta']);
+      const [resultado] = await conexao.query<ResultSetHeader>(
+        "INSERT INTO agendamento (id_paciente, paciente_uuid, id_profissional, id_procedimento, data, horario_inicio, horario_fim, data_hora_agendamento, valor_cobrado, observacoes, tipo_atendimento, reserva_excepcional, origem, status) VALUES (?, ?, ?, ?, ?, ?, ?, TIMESTAMP(?, ?), ?, ?, ?, ?, 'Humano_Recepcao', 'Agendado')",
+        [pacientes[0].id_paciente, paciente_id, profissional_id, servico_id, data, horario_inicio, reserva.fim, data, horario_inicio, reserva.preco, sanitizarTexto(req.body.observacoes || ''), req.body.tipo_atendimento === 'Retorno' ? 'Retorno' : 'Primeira_Consulta', excepcional ? 1 : 0]);
       if (resultado.affectedRows !== 1) throw new Error('Agendamento não gravado.');
       await conexao.query(
         "INSERT INTO historico_status_agendamento (id_agendamento, status_novo, tipo_evento, alterado_por, id_usuario, motivo) VALUES (?, 'Agendado', 'CRIACAO', ?, ?, ?)",
@@ -200,7 +266,7 @@ router.post('/agendamentos', async (req: Request, res: Response): Promise<any> =
   } catch (erro) { return responderFalha(res, erro); }
 });
 
-router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Promise<any> => {
+router.get('/profissionais/:id/agenda', async (req: Request, res: Response) => {
   const { id } = req.params;
   const { data, data_inicio, data_fim, periodo } = req.query;
 
@@ -216,7 +282,7 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
   let tipoPeriodo: string = (periodo as string) || 'dia';
 
   if (tipoPeriodo === 'semana') {
-    const ref = (data as string) || (data_inicio as string) || new Date().toISOString().split('T')[0];
+    const ref = (data as string) || (data_inicio as string) || obterDataClinicaISO();
     if (!validarFormatoData(ref)) {
       return res.status(400).json({ sucesso: false, erro: 'Formato de data de referência inválido. Use YYYY-MM-DD.' });
     }
@@ -228,7 +294,7 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
     dtFim = data_fim as string;
     tipoPeriodo = 'personalizado';
   } else {
-    const dataRef = (data as string) || (data_inicio as string) || new Date().toISOString().split('T')[0];
+    const dataRef = (data as string) || (data_inicio as string) || obterDataClinicaISO();
     dtInicio = dataRef;
     dtFim = dataRef;
     tipoPeriodo = 'dia';
@@ -242,7 +308,7 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
 
   try {
     // 1. Verificar se o profissional existe (CA01)
-    const [profs]: any = await pool.query(
+    const [profs] = await pool.query<RowDataPacket[]>(
       "SELECT id_profissional AS id, nome, COALESCE(especialidade_principal, 'Especialista') AS especialidade, ativo FROM profissional WHERE id_profissional = ?",
       [profId]
     );
@@ -254,7 +320,7 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
     const profissional = profs[0];
 
     // 2. Buscar agendamentos do profissional no período (CA02)
-    const [agendamentos]: any = await pool.query(
+    const [agendamentos] = await pool.query<AgendamentoGradeRow[]>(
       `SELECT 
          a.id_agendamento AS id,
          DATE_FORMAT(a.data, '%Y-%m-%d') as data,
@@ -284,25 +350,21 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
     );
 
     // 3. Buscar bloqueios do profissional no período (IK-87 & IK-81)
-    let bloqueios: any[] = [];
-    try {
-      const [blRows]: any = await pool.query(
-        `SELECT 
-           id_bloqueio AS id,
-           id_profissional AS profissional_id,
-           DATE_FORMAT(data, '%Y-%m-%d') as data,
-           TIME_FORMAT(horario_inicio, '%H:%i') as horario_inicio,
-           TIME_FORMAT(horario_fim, '%H:%i') as horario_fim,
-           motivo
-         FROM bloqueio_agenda
-         WHERE id_profissional = ?
-           AND data >= ?
-           AND data <= ?
-         ORDER BY data ASC, horario_inicio ASC`,
-        [profId, dtInicio, dtFim]
-      );
-      bloqueios = blRows;
-    } catch (erro) { throw erro; }
+    const [bloqueios] = await pool.query<BloqueioGradeRow[]>(
+      `SELECT 
+         id_bloqueio AS id,
+         id_profissional AS profissional_id,
+         DATE_FORMAT(data, '%Y-%m-%d') as data,
+         TIME_FORMAT(horario_inicio, '%H:%i') as horario_inicio,
+         TIME_FORMAT(horario_fim, '%H:%i') as horario_fim,
+         motivo
+       FROM bloqueio_agenda
+       WHERE id_profissional = ?
+         AND data >= ?
+         AND data <= ?
+       ORDER BY data ASC, horario_inicio ASC`,
+      [profId, dtInicio, dtFim]
+    );
 
     const agenda = agendaComPrivacidade(req, agendamentos);
     const resumo = calcularResumoAgenda(agenda, bloqueios.length);
@@ -320,12 +382,8 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
       resumo
     });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao consultar agenda do profissional:', error);
-    return responderFalha(res, error);
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao consultar agenda do profissional:', 'Não foi possível consultar a agenda do profissional.');
   }
 });
 
@@ -333,7 +391,7 @@ router.get('/profissionais/:id/agenda', async (req: Request, res: Response): Pro
 // ENDPOINT: GET /api/agendamentos/dia?data=YYYY-MM-DD (Grade de Agenda do Dia)
 // Suporta filtro opcional por profissional_id (IK-81)
 // ============================================================================
-router.get('/agendamentos/dia', async (req: Request, res: Response): Promise<any> => {
+router.get('/agendamentos/dia', async (req: Request, res: Response) => {
   try {
     const { data, profissional_id } = req.query;
 
@@ -373,7 +431,7 @@ router.get('/agendamentos/dia', async (req: Request, res: Response): Promise<any
        JOIN procedimento s ON a.id_procedimento = s.id_procedimento
        WHERE a.data = ? AND a.status != 'Cancelado'
     `;
-    const paramsAg: any[] = [data as string];
+    const paramsAg: (string | number)[] = [data as string];
 
     if (profissional_id) {
       queryAg += ` AND a.id_profissional = ?`;
@@ -382,49 +440,41 @@ router.get('/agendamentos/dia', async (req: Request, res: Response): Promise<any
 
     queryAg += ` ORDER BY pr.id_profissional, a.horario_inicio`;
 
-    const [rows] = await pool.query<any[]>(queryAg, paramsAg);
+    const [rows] = await pool.query<AgendamentoGradeRow[]>(queryAg, paramsAg);
 
     // Buscar bloqueios de horários do dia (IK-87)
-    let bloqueios: any[] = [];
-    try {
-      let queryBl = `
-        SELECT 
-           id_bloqueio AS id,
-           id_profissional AS profissional_id,
-           DATE_FORMAT(data, '%Y-%m-%d') as data,
-           TIME_FORMAT(horario_inicio, '%H:%i') as horario_inicio,
-           TIME_FORMAT(horario_fim, '%H:%i') as horario_fim,
-           motivo
-         FROM bloqueio_agenda
-         WHERE data = ?
-      `;
-      const paramsBl: any[] = [data as string];
-      if (profissional_id) {
-        queryBl += ` AND id_profissional = ?`;
-        paramsBl.push(Number(profissional_id));
-      }
-      queryBl += ` ORDER BY id_profissional, horario_inicio`;
+    let queryBl = `
+      SELECT 
+         id_bloqueio AS id,
+         id_profissional AS profissional_id,
+         DATE_FORMAT(data, '%Y-%m-%d') as data,
+         TIME_FORMAT(horario_inicio, '%H:%i') as horario_inicio,
+         TIME_FORMAT(horario_fim, '%H:%i') as horario_fim,
+         motivo
+       FROM bloqueio_agenda
+       WHERE data = ?
+    `;
+    const paramsBl: (string | number)[] = [data as string];
+    if (profissional_id) {
+      queryBl += ` AND id_profissional = ?`;
+      paramsBl.push(Number(profissional_id));
+    }
+    queryBl += ` ORDER BY id_profissional, horario_inicio`;
 
-      const [blRows] = await pool.query(queryBl, paramsBl);
-      bloqueios = blRows as any[];
-    } catch (erro) { throw erro; }
+    const [bloqueios] = await pool.query<BloqueioGradeRow[]>(queryBl, paramsBl);
 
     return res.status(200).json({ sucesso: true, dados: agendaComPrivacidade(req, rows),
       bloqueios: bloqueiosComPrivacidade(req, bloqueios) });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar grade de agenda:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar agenda do dia.' });
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao buscar grade de agenda:', 'Erro interno ao buscar agenda do dia.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: PUT /api/agendamentos/:id/status (Atualizar status do agendamento)
 // ============================================================================
-router.put('/agendamentos/:id/status', async (req: Request, res: Response): Promise<any> => {
+router.put('/agendamentos/:id/status', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     const { status, validarChegada } = req.body;
@@ -450,7 +500,7 @@ router.put('/agendamentos/:id/status', async (req: Request, res: Response): Prom
       }
     }
     const statusAtual = await transacaoAgenda([profissionalId], async conexao => {
-      const [rows] = await conexao.query<any[]>(`SELECT a.*, ${reservaExcepcionalNaOcorrencia('a')} AS excepcional
+      const [rows] = await conexao.query<AgendamentoLockRow[]>(`SELECT a.*, ${reservaExcepcionalNaOcorrencia('a')} AS excepcional
         FROM agendamento a WHERE id_agendamento = ? FOR UPDATE`, [id]);
       const atual = rows[0];
       if (!atual) throw new ErroOperacao(404, 'Agendamento não encontrado.');
@@ -483,25 +533,25 @@ router.put('/agendamentos/:id/status', async (req: Request, res: Response): Prom
 // ============================================================================
 // ENDPOINT: PUT /api/agendamentos/:id/reagendar (Reagendar atendimento - IK-85)
 // ============================================================================
-router.put('/agendamentos/:id/reagendar', async (req: Request, res: Response): Promise<any> => {
+router.put('/agendamentos/:id/reagendar', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     const { data, horario_inicio, motivo } = req.body;
     validarDataHora(data, horario_inicio);
     const profissionalId = await profissionalDoAgendamento(id);
     const dados = await transacaoAgenda([profissionalId], async conexao => {
-      const [rows] = await conexao.query<any[]>("SELECT *, DATE_FORMAT(data, '%Y-%m-%d') AS data FROM agendamento WHERE id_agendamento = ? FOR UPDATE", [id]);
+      const [rows] = await conexao.query<AgendamentoLockRow[]>("SELECT *, DATE_FORMAT(data, '%Y-%m-%d') AS data FROM agendamento WHERE id_agendamento = ? FOR UPDATE", [id]);
       const atual = rows[0];
       if (!atual) throw new ErroOperacao(404, 'Agendamento não encontrado.');
       if (['Cancelado', 'No_Show', 'Concluído', 'Realizado', 'Em Atendimento'].includes(atual.status)) throw new ErroOperacao(409, 'Este atendimento não pode ser reagendado no status atual.');
       const reserva = await validarReserva(conexao, profissionalId, atual.id_procedimento, data, horario_inicio, id);
       await conexao.query('SELECT id_paciente FROM paciente WHERE uuid = ? FOR UPDATE', [atual.paciente_uuid]);
-      const [ocupado] = await conexao.query<any[]>("SELECT id_agendamento FROM agendamento WHERE paciente_uuid = ? AND data = ? AND id_agendamento <> ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ? FOR UPDATE", [atual.paciente_uuid, data, id, horario_inicio, reserva.fim]);
+      const [ocupado] = await conexao.query<RowDataPacket[]>("SELECT id_agendamento FROM agendamento WHERE paciente_uuid = ? AND data = ? AND id_agendamento <> ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ? FOR UPDATE", [atual.paciente_uuid, data, id, horario_inicio, reserva.fim]);
       if (ocupado.length) throw new ErroOperacao(409, 'Paciente já possui atendimento neste horário.');
       const texto = sanitizarTexto(typeof motivo === 'string' ? motivo : '') || ('Reagendado para ' + data + ' às ' + horario_inicio);
       await gravarHistorico(conexao, atual, 'Reagendado', req.usuario, () => conexao.query(
         `UPDATE agendamento SET data = ?, horario_inicio = ?, horario_fim = ?, data_hora_agendamento = TIMESTAMP(?, ?),
-         status = 'Reagendado', data_hora_checkin = NULL, checkin_recepcao = 0 WHERE id_agendamento = ?`,
+         status = 'Reagendado', data_hora_checkin = NULL, checkin_recepcao = 0, reserva_excepcional = 0 WHERE id_agendamento = ?`,
         [data, horario_inicio, reserva.fim, data, horario_inicio, id]), texto,
       { anterior: `${atual.data} ${atual.horario_inicio}`, novo: `${data} ${horario_inicio}` });
       return { id, data, horario_inicio, horario_fim: reserva.fim, status: 'Reagendado' };
@@ -512,10 +562,10 @@ router.put('/agendamentos/:id/reagendar', async (req: Request, res: Response): P
 // ============================================================================
 // ENDPOINT: GET /api/agendamentos/:id/historico (Histórico de alterações - IK-97)
 // ============================================================================
-router.get('/agendamentos/:id/historico', async (req: Request, res: Response): Promise<any> => {
+router.get('/agendamentos/:id/historico', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
-    const [agendamentoRows] = await pool.query<any[]>(
+    const [agendamentoRows] = await pool.query<RowDataPacket[]>(
       `SELECT a.id_agendamento AS id,
               DATE_FORMAT(a.data, '%Y-%m-%d') AS data,
               TIME_FORMAT(a.horario_inicio, '%H:%i') AS horario_inicio,
@@ -535,7 +585,7 @@ router.get('/agendamentos/:id/historico', async (req: Request, res: Response): P
     );
     if (!agendamentoRows.length) throw new ErroOperacao(404, 'Agendamento não encontrado.');
 
-    const [historico] = await pool.query<any[]>(
+    const [historico] = await pool.query<RowDataPacket[]>(
       `SELECT id_historico AS id,
               id_agendamento,
               status_anterior,
@@ -565,7 +615,7 @@ router.get('/agendamentos/:id/historico', async (req: Request, res: Response): P
 // ============================================================================
 // ENDPOINT: POST /api/bloqueios (Criar bloqueio de horário na agenda - IK-87)
 // ============================================================================
-router.post('/bloqueios', async (req: Request, res: Response): Promise<any> => {
+router.post('/bloqueios', async (req: Request, res: Response) => {
   try {
     const { data, horario_inicio, horario_fim } = req.body;
     validarDataHora(data, horario_inicio);
@@ -579,12 +629,12 @@ router.post('/bloqueios', async (req: Request, res: Response): Promise<any> => {
     if (converterHorarioParaMinutos(horario_inicio) >= converterHorarioParaMinutos(horario_fim)) throw new ErroOperacao(400, 'Início deve ser anterior ao fim.');
     const motivo = sanitizarTexto(typeof req.body.motivo === 'string' ? req.body.motivo : '') || 'Horário Bloqueado';
     const id = await transacaoAgenda([profissional_id], async conexao => {
-      const [profs] = await conexao.query<any[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profissional_id]);
+      const [profs] = await conexao.query<RowDataPacket[]>('SELECT ativo FROM profissional WHERE id_profissional = ?', [profissional_id]);
       if (!profs.length || !profs[0].ativo) throw new ErroOperacao(400, 'Profissional inativo ou não cadastrado.');
-      const [ag] = await conexao.query<any[]>("SELECT id_agendamento FROM agendamento WHERE id_profissional = ? AND data = ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ?", [profissional_id, data, horario_inicio, horario_fim]);
-      const [bl] = await conexao.query<any[]>('SELECT id_bloqueio FROM bloqueio_agenda WHERE id_profissional = ? AND data = ? AND ? < horario_fim AND horario_inicio < ?', [profissional_id, data, horario_inicio, horario_fim]);
+      const [ag] = await conexao.query<RowDataPacket[]>("SELECT id_agendamento FROM agendamento WHERE id_profissional = ? AND data = ? AND status <> 'Cancelado' AND ? < horario_fim AND horario_inicio < ?", [profissional_id, data, horario_inicio, horario_fim]);
+      const [bl] = await conexao.query<RowDataPacket[]>('SELECT id_bloqueio FROM bloqueio_agenda WHERE id_profissional = ? AND data = ? AND ? < horario_fim AND horario_inicio < ?', [profissional_id, data, horario_inicio, horario_fim]);
       if (ag.length || bl.length) throw new ErroOperacao(409, 'O bloqueio conflita com um atendimento ou outro bloqueio.');
-      const [resultado]: any = await conexao.query('INSERT INTO bloqueio_agenda (id_profissional, data, horario_inicio, horario_fim, motivo) VALUES (?, ?, ?, ?, ?)', [profissional_id, data, horario_inicio, horario_fim, motivo]);
+      const [resultado] = await conexao.query<ResultSetHeader>('INSERT INTO bloqueio_agenda (id_profissional, data, horario_inicio, horario_fim, motivo) VALUES (?, ?, ?, ?, ?)', [profissional_id, data, horario_inicio, horario_fim, motivo]);
       return resultado.insertId;
     });
     return res.status(201).json({ sucesso: true, mensagem: 'Horário bloqueado com sucesso!', dados: { id, profissional_id, data, horario_inicio, horario_fim, motivo } });
@@ -593,9 +643,15 @@ router.post('/bloqueios', async (req: Request, res: Response): Promise<any> => {
 // ============================================================================
 // ENDPOINT: GET /api/bloqueios (Consultar bloqueios da agenda - IK-87)
 // ============================================================================
-router.get('/bloqueios', async (req: Request, res: Response): Promise<any> => {
+router.get('/bloqueios', async (req: Request, res: Response) => {
   try {
     const { data, profissional_id } = req.query;
+    if (data !== undefined && (typeof data !== 'string' || !validarFormatoData(data))) {
+      return res.status(400).json({ sucesso: false, erro: 'Formato de data inválido. Use YYYY-MM-DD.' });
+    }
+    if (profissional_id !== undefined && (typeof profissional_id !== 'string' || !validarIdNumerico(profissional_id))) {
+      return res.status(400).json({ sucesso: false, erro: 'ID do profissional inválido.' });
+    }
 
     let sql = `
       SELECT 
@@ -611,7 +667,7 @@ router.get('/bloqueios', async (req: Request, res: Response): Promise<any> => {
       JOIN profissional pr ON b.id_profissional = pr.id_profissional
       WHERE 1=1
     `;
-    const params: any[] = [];
+    const params: (string | number)[] = [];
 
     if (data) {
       sql += ' AND b.data = ?';
@@ -619,27 +675,23 @@ router.get('/bloqueios', async (req: Request, res: Response): Promise<any> => {
     }
     if (profissional_id) {
       sql += ' AND b.id_profissional = ?';
-      params.push(profissional_id);
+      params.push(Number(profissional_id));
     }
 
-    sql += ' ORDER BY b.data, b.horario_inicio';
+    sql += ' ORDER BY b.data DESC, b.horario_inicio ASC LIMIT 500';
 
-    const [rows] = await pool.query<any[]>(sql, params);
+    const [rows] = await pool.query<BloqueioGradeRow[]>(sql, params);
     return res.status(200).json({ sucesso: true, dados: bloqueiosComPrivacidade(req, rows) });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar bloqueios:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao consultar bloqueios.' });
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao buscar bloqueios:', 'Erro interno ao consultar bloqueios.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: DELETE /api/bloqueios/:id (Remover bloqueio da agenda - IK-87)
 // ============================================================================
-router.delete('/bloqueios/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/bloqueios/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
@@ -647,7 +699,7 @@ router.delete('/bloqueios/:id', async (req: Request, res: Response): Promise<any
       return res.status(400).json({ sucesso: false, erro: 'ID do bloqueio inválido.' });
     }
 
-    const [existing]: any = await pool.query('SELECT id_bloqueio, id_profissional FROM bloqueio_agenda WHERE id_bloqueio = ?', [id]);
+    const [existing] = await pool.query<RowDataPacket[]>('SELECT id_bloqueio, id_profissional FROM bloqueio_agenda WHERE id_bloqueio = ?', [id]);
     if (existing.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Bloqueio não encontrado.' });
     }
@@ -668,19 +720,15 @@ router.delete('/bloqueios/:id', async (req: Request, res: Response): Promise<any
       mensagem: 'Bloqueio removido com sucesso! O horário voltou a ficar disponível para novos atendimentos.'
     });
 
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao remover bloqueio:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao remover bloqueio.' });
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao remover bloqueio:', 'Erro interno ao remover bloqueio.');
   }
 });
 
 // ============================================================================
 // ENDPOINTS IK-14: JORNADA E INTERVALOS DOS PROFISSIONAIS
 // ============================================================================
-router.get('/profissionais/:id/jornada', async (req: Request, res: Response): Promise<any> => {
+router.get('/profissionais/:id/jornada', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     if (!validarIdNumerico(id)) {
@@ -691,7 +739,7 @@ router.get('/profissionais/:id/jornada', async (req: Request, res: Response): Pr
       throw new ErroOperacao(403, 'Você só pode consultar a jornada de trabalho da sua própria agenda.');
     }
 
-    const [rows]: any = await pool.query(
+    const [rows] = await pool.query<JornadaRow[]>(
       `SELECT id_jornada, id_profissional, dia_semana, ativo, 
               TIME_FORMAT(horario_inicio, '%H:%i') as horario_inicio, 
               TIME_FORMAT(horario_fim, '%H:%i') as horario_fim, 
@@ -705,7 +753,7 @@ router.get('/profissionais/:id/jornada', async (req: Request, res: Response): Pr
 
     const diasNomes = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
     const resultado = [0, 1, 2, 3, 4, 5, 6].map(dia => {
-      const encontrada = rows.find((r: any) => r.dia_semana === dia);
+      const encontrada = rows.find(r => r.dia_semana === dia);
       if (encontrada) {
         return { ...encontrada, dia_nome: diasNomes[dia] };
       }
@@ -723,16 +771,12 @@ router.get('/profissionais/:id/jornada', async (req: Request, res: Response): Pr
     });
 
     return res.status(200).json({ sucesso: true, dados: resultado });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar jornada do profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao consultar jornada do profissional.' });
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao buscar jornada do profissional:', 'Erro interno ao consultar jornada do profissional.');
   }
 });
 
-router.put('/profissionais/:id/jornada', async (req: Request, res: Response): Promise<any> => {
+router.put('/profissionais/:id/jornada', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     if (req.usuario?.perfil === 'PROFISSIONAL') {
@@ -764,9 +808,12 @@ router.put('/profissionais/:id/jornada', async (req: Request, res: Response): Pr
 // ============================================================================
 // ENDPOINTS IK-83: EXCEÇÕES DE DISPONIBILIDADE
 // ============================================================================
-router.get('/excecoes', async (req: Request, res: Response): Promise<any> => {
+router.get('/excecoes', async (req: Request, res: Response) => {
   try {
     const { profissional_id } = req.query;
+    if (profissional_id !== undefined && (typeof profissional_id !== 'string' || !validarIdNumerico(profissional_id))) {
+      return res.status(400).json({ sucesso: false, erro: 'ID do profissional inválido.' });
+    }
     let sql = `
       SELECT e.id_excecao as id, DATE_FORMAT(e.data, '%Y-%m-%d') as data, e.id_profissional, 
              p.nome as profissional_nome, e.tipo_excecao, 
@@ -777,25 +824,21 @@ router.get('/excecoes', async (req: Request, res: Response): Promise<any> => {
       LEFT JOIN profissional p ON e.id_profissional = p.id_profissional 
       WHERE 1=1
     `;
-    const params: any[] = [];
+    const params: number[] = [];
     if (profissional_id) {
       sql += ' AND (e.id_profissional IS NULL OR e.id_profissional = ?)';
-      params.push(profissional_id);
+      params.push(Number(profissional_id));
     }
-    sql += ' ORDER BY e.data ASC';
+    sql += ' ORDER BY e.data DESC LIMIT 500';
 
-    const [rows] = await pool.query(sql, params);
+    const [rows] = await pool.query<RowDataPacket[]>(sql, params);
     return res.status(200).json({ sucesso: true, dados: rows });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar exceções:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar exceções.' });
+  } catch (error: unknown) {
+    return responderErroAgenda(res, error, 'Erro ao buscar exceções:', 'Erro interno ao buscar exceções.');
   }
 });
 
-router.post('/excecoes', async (req: Request, res: Response): Promise<any> => {
+router.post('/excecoes', async (req: Request, res: Response) => {
   try {
     const { data, tipo_excecao, horario_inicio, horario_fim } = req.body;
     validarDataHora(data, '08:00');
@@ -805,25 +848,25 @@ router.post('/excecoes', async (req: Request, res: Response): Promise<any> => {
     const motivo = sanitizarTexto(typeof req.body.motivo === 'string' ? req.body.motivo : '');
     if (!motivo) throw new ErroOperacao(400, 'Informe o motivo da exceção.');
     const dados = await transacaoAgenda(profissional === null ? null : [profissional], async conexao => {
-      const [existe] = await conexao.query<any[]>('SELECT id_excecao FROM excecao_disponibilidade WHERE data = ? AND id_profissional <=> ?', [data, profissional]);
+      const [existe] = await conexao.query<RowDataPacket[]>('SELECT id_excecao FROM excecao_disponibilidade WHERE data = ? AND id_profissional <=> ?', [data, profissional]);
       if (existe.length) throw new ErroOperacao(409, 'Já existe uma exceção para esta data e profissional.');
       const inicio = tipo_excecao === 'Horario_Especial' ? horario_inicio : null;
       const fim = tipo_excecao === 'Horario_Especial' ? horario_fim : null;
-      const [resultado]: any = await conexao.query('INSERT INTO excecao_disponibilidade (data, id_profissional, tipo_excecao, horario_inicio, horario_fim, motivo) VALUES (?, ?, ?, ?, ?, ?)', [data, profissional, tipo_excecao, inicio, fim, motivo]);
+      const [resultado] = await conexao.query<ResultSetHeader>('INSERT INTO excecao_disponibilidade (data, id_profissional, tipo_excecao, horario_inicio, horario_fim, motivo) VALUES (?, ?, ?, ?, ?, ?)', [data, profissional, tipo_excecao, inicio, fim, motivo]);
       await verificarAgendaAposConfiguracao(conexao, profissional, data);
       return { id: resultado.insertId, data, id_profissional: profissional, tipo_excecao, horario_inicio: inicio, horario_fim: fim, motivo };
     });
     return res.status(201).json({ sucesso: true, mensagem: 'Exceção cadastrada com sucesso!', dados });
   } catch (erro) { return responderFalha(res, erro); }
 });
-router.delete('/excecoes/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/excecoes/:id', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     await transacaoAgenda(null, async conexao => {
-      const [rows] = await conexao.query<any[]>("SELECT *, DATE_FORMAT(data, '%Y-%m-%d') AS data FROM excecao_disponibilidade WHERE id_excecao = ? FOR UPDATE", [id]);
+      const [rows] = await conexao.query<RowDataPacket[]>("SELECT id_profissional, DATE_FORMAT(data, '%Y-%m-%d') AS data FROM excecao_disponibilidade WHERE id_excecao = ? FOR UPDATE", [id]);
       if (!rows.length) throw new ErroOperacao(404, 'Exceção não encontrada.');
       await conexao.query('DELETE FROM excecao_disponibilidade WHERE id_excecao = ?', [id]);
-      await verificarAgendaAposConfiguracao(conexao, rows[0].id_profissional, rows[0].data);
+      await verificarAgendaAposConfiguracao(conexao, rows[0].id_profissional as number | null, String(rows[0].data));
     });
     return res.json({ sucesso: true, mensagem: 'Exceção removida com sucesso!' });
   } catch (erro) { return responderFalha(res, erro); }

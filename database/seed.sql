@@ -16,7 +16,6 @@ TRUNCATE TABLE historico_status_agendamento;
 TRUNCATE TABLE avaliacao_atendimento;
 TRUNCATE TABLE pagamento;
 TRUNCATE TABLE agendamento;
-TRUNCATE TABLE capacidade_diaria;
 TRUNCATE TABLE sessao_chatbot;
 TRUNCATE TABLE paciente;
 TRUNCATE TABLE profissional_especialidade;
@@ -102,20 +101,6 @@ INSERT INTO sessao_chatbot (id_sessao, identificador_chat, data_hora_inicio, dat
 (6, 'CHAT-20261003-001', '2026-10-03 16:00:00', '2026-10-03 16:04:12', 'Agendamento_Concluido', 0),
 (7, 'CHAT-20261004-001', '2026-10-04 10:00:00', '2026-10-04 10:03:00', 'Abandonada', 0),
 (8, 'CHAT-20261005-001', '2026-10-05 11:30:00', '2026-10-05 11:35:40', 'Agendamento_Concluido', 0);
-
--- =====================================================================
--- 7. CAPACIDADE DIÁRIA (Com suporte a capacidade global e por especialidade)
--- =====================================================================
-INSERT INTO capacidade_diaria (data_referencia, id_especialidade, vagas_totais, observacao) VALUES
-('2026-10-01', NULL, 12, 'Dia normal de atendimento global'),
-('2026-10-02', NULL, 12, 'Dia normal de atendimento global'),
-('2026-10-03', NULL, 12, 'Sábado - atendimento reduzido'),
-('2026-10-05', NULL, 12, 'Segunda-feira normal'),
-('2026-10-06', NULL, 12, 'Terça-feira normal'),
-('2026-10-07', NULL, 12, 'Quarta-feira normal'),
-('2026-10-08', NULL, 12, 'Quinta-feira normal'),
-('2026-10-09', NULL, 12, 'Sexta-feira normal'),
-('2026-10-10', NULL, 12, 'Sábado normal');
 
 -- =====================================================================
 -- 8. AGENDAMENTOS (Central Única - Grade Horária e Métricas)

@@ -96,15 +96,35 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
   const [bookingInitialHorario, setBookingInitialHorario] = useState<string | undefined>(undefined);
   const [bookingInitialProfissionalId, setBookingInitialProfissionalId] = useState<number | undefined>(undefined);
 
-  // Sistema de Toasts/Notificações
+  // Sistema de Toasts/Notificações com cleanup seguro de timers
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach(t => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    const t = toastTimersRef.current.get(id);
+    if (t !== undefined) {
+      window.clearTimeout(t);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts(prev => prev.filter(item => item.id !== id));
+  }, []);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts(prev => [...prev, { id, message, type }]);
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts(prev => prev.filter(t => t.id !== id));
     }, 4500);
+    toastTimersRef.current.set(id, timer);
   }, []);
 
   // Carregar dados da API
@@ -144,11 +164,11 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
   const consultarResumoWhatsApp = useCallback(async () => {
     if (!usuario || usuario.perfil === 'PROFISSIONAL') return;
     try {
-      const res = await apiFetch('/api/comunicacoes/whatsapp/painel');
+      const res = await apiFetch('/api/comunicacoes/whatsapp/resumo');
       if (!res.ok) return;
-      const json = await lerJsonSeguro<{ sucesso?: boolean; dados?: { resumo?: { transbordosPendentes?: number } } }>(res);
+      const json = await lerJsonSeguro<{ sucesso?: boolean; dados?: { transbordos_pendentes?: number } }>(res);
       if (json?.sucesso) {
-        setTransbordosPendentes(Number(json.dados?.resumo?.transbordosPendentes || 0));
+        setTransbordosPendentes(Number(json.dados?.transbordos_pendentes || 0));
       }
     } catch {
       // Silencioso no badge de topo
@@ -158,15 +178,13 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
   useEffect(() => {
     if (!usuario || usuario.perfil === 'PROFISSIONAL') return;
     const inicio = window.setTimeout(() => { void consultarResumoWhatsApp(); }, 0);
-    const timer = window.setInterval(() => { void consultarResumoWhatsApp(); }, 45000);
     return () => {
       window.clearTimeout(inicio);
-      window.clearInterval(timer);
     };
   }, [usuario, consultarResumoWhatsApp]);
 
   useClinicUpdates(() => { void fetchDashboardData(); }, ['pacientes', 'servicos', 'categorias', 'profissionais']);
-  useClinicUpdates(() => { void consultarResumoWhatsApp(); }, ['comunicacoes']);
+  useClinicUpdates(() => { void consultarResumoWhatsApp(); }, ['comunicacoes', 'agendamentos']);
 
   // Abrir agendamento a partir de slot clicado na grade
   const handleAbrirAgendamentoDaGrade = (params: {
@@ -231,23 +249,39 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
   return (
     <div className="min-h-screen bg-light-gray text-dark font-sans transition-colors duration-300">
       
-      {/* Toast Notification Container */}
-      <div className="fixed bottom-4 left-4 right-4 sm:left-auto sm:bottom-5 sm:right-5 sm:max-w-sm z-50 flex flex-col gap-3">
+      {/* Toast Notification Container (topo direito para não colidir com barra flutuante da grade) */}
+      <div
+        role="region"
+        aria-label="Notificações"
+        aria-live="polite"
+        className="fixed top-20 left-4 right-4 sm:left-auto sm:right-5 sm:max-w-sm z-50 flex flex-col gap-3 pointer-events-none"
+      >
         {toasts.map(toast => (
           <div
             key={toast.id}
-            className={`p-4 rounded-2xl shadow-premium border flex items-start gap-3 backdrop-blur-md animate-in slide-in-from-right duration-300 ${
-              toast.type === 'success' ? 'bg-primary/10 border-primary/30 text-primary-dark' :
-              toast.type === 'error' ? 'bg-red-500/10 border-red-500/30 text-red-700' :
-              'bg-white/95 border-gray/10 text-dark'
+            role={toast.type === 'error' ? 'alert' : 'status'}
+            className={`pointer-events-auto p-4 rounded-2xl shadow-premium border flex items-start justify-between gap-3 backdrop-blur-md animate-in slide-in-from-right duration-300 ${
+              toast.type === 'success' ? 'bg-emerald-50/95 border-emerald-300 text-emerald-900' :
+              toast.type === 'error' ? 'bg-red-50/95 border-red-300 text-red-800' :
+              'bg-white/95 border-gray/15 text-dark'
             }`}
           >
-            <span className="text-sm font-bold">
-              {toast.type === 'success' && '✓'}
-              {toast.type === 'error' && '!'}
-              {toast.type === 'info' && 'i'}
-            </span>
-            <p className="text-xs font-semibold leading-relaxed">{toast.message}</p>
+            <div className="flex items-start gap-2.5 min-w-0">
+              <span className="text-sm font-bold shrink-0" aria-hidden="true">
+                {toast.type === 'success' && '✓'}
+                {toast.type === 'error' && '!'}
+                {toast.type === 'info' && 'i'}
+              </span>
+              <p className="text-xs font-semibold leading-relaxed break-words">{toast.message}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => dismissToast(toast.id)}
+              aria-label="Fechar notificação"
+              className="text-current opacity-60 hover:opacity-100 text-xs font-bold px-1 cursor-pointer shrink-0"
+            >
+              ×
+            </button>
           </div>
         ))}
       </div>
@@ -326,7 +360,7 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
                   );
                   setIsBookingModalOpen(true);
                 }}
-                className="bg-primary hover:bg-primary-dark text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-md shadow-primary/10 hover:shadow-primary/25 active:scale-95 transition-all duration-150 flex items-center gap-1.5 cursor-pointer"
+                className="bg-primary hover:bg-primary-dark text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-md shadow-primary/10 hover:shadow-primary/25 active:scale-95 transition-all duration-150 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
               >
                 <svg className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M12 4v16m8-8H4" />
@@ -352,12 +386,13 @@ export default function DashboardDemo({ usuario, onLogout, rota, buscaUrl, onNav
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Banner de Erro da API */}
         {apiError && (
-          <div className="mb-6 bg-red-50 border-l-4 border-red-500 p-4 rounded-xl flex items-center justify-between shadow-sm">
+          <div role="alert" className="mb-6 bg-red-50 border-l-4 border-red-500 p-4 rounded-xl flex items-center justify-between shadow-sm">
             <div className="flex items-center gap-3">
               <span className="text-red-500 text-sm font-bold">[Aviso]</span>
               <p className="text-sm text-red-700 font-semibold">{apiError}</p>
             </div>
-            <button 
+            <button
+              type="button"
               onClick={() => {
                 if (apiError.toLowerCase().includes('sessão') || apiError.toLowerCase().includes('autenticação')) {
                   onLogout?.();

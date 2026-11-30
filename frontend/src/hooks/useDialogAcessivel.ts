@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef } from 'react';
 
 const focaveis = 'button, input, select, textarea, a[href], [tabindex]';
+const pilhaDialogos: HTMLElement[] = [];
 
 export function useDialogAcessivel(aberto: boolean, onFechar: () => void, ocupado = false) {
   const ref = useRef<HTMLDivElement>(null);
@@ -10,10 +11,15 @@ export function useDialogAcessivel(aberto: boolean, onFechar: () => void, ocupad
     const dialogo = ref.current;
     if (!aberto || !dialogo) return;
     const acionador = document.activeElement;
+    pilhaDialogos.push(dialogo);
     dialogo.focus();
 
     function tratarTecla(evento: KeyboardEvent) {
       if (!dialogo || evento.defaultPrevented) return;
+      if (document.querySelector('.swal2-container')) return;
+      // Somente o diálogo no topo da pilha responde a Escape e Tab (suporte a modais empilhados)
+      if (pilhaDialogos[pilhaDialogos.length - 1] !== dialogo) return;
+
       if (evento.key === 'Escape') {
         evento.preventDefault();
         evento.stopPropagation();
@@ -35,9 +41,11 @@ export function useDialogAcessivel(aberto: boolean, onFechar: () => void, ocupad
       }
     }
 
-    dialogo.addEventListener('keydown', tratarTecla);
+    document.addEventListener('keydown', tratarTecla);
     return () => {
-      dialogo.removeEventListener('keydown', tratarTecla);
+      document.removeEventListener('keydown', tratarTecla);
+      const idx = pilhaDialogos.lastIndexOf(dialogo);
+      if (idx !== -1) pilhaDialogos.splice(idx, 1);
       if (acionador instanceof HTMLElement && acionador.isConnected) acionador.focus();
     };
   }, [aberto]);

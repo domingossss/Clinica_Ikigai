@@ -316,7 +316,19 @@ export function validarPeriodoAgenda(dataInicio: string, dataFim: string): { val
 }
 
 /**
- * CA03: Calcula o intervalo da semana operacional (Segunda a Sexta) para uma data de referência.
+ * Retorna a data atual no fuso horário operacional da clínica (YYYY-MM-DD),
+ * evitando deslocamento de dia em UTC após 21h BRT.
+ */
+export function obterDataClinicaISO(agora = new Date(), fuso = 'America/Sao_Paulo'): string {
+  try {
+    return new Intl.DateTimeFormat('sv-SE', { timeZone: fuso }).format(agora);
+  } catch {
+    return new Intl.DateTimeFormat('sv-SE', { timeZone: 'America/Sao_Paulo' }).format(agora);
+  }
+}
+
+/**
+ * CA03: Calcula o intervalo completo da semana (Segunda a Domingo) para uma data de referência.
  */
 export function calcularIntervaloSemana(dataReferencia: string): PeriodoAgenda {
   const d = new Date(dataReferencia + 'T12:00:00');
@@ -328,9 +340,9 @@ export function calcularIntervaloSemana(dataReferencia: string): PeriodoAgenda {
   const segunda = new Date(d);
   segunda.setDate(d.getDate() + diffSegunda);
 
-  // Sexta-feira = segunda + 4 dias
-  const sexta = new Date(segunda);
-  sexta.setDate(segunda.getDate() + 6);
+  // Domingo = segunda + 6 dias
+  const domingo = new Date(segunda);
+  domingo.setDate(segunda.getDate() + 6);
 
   const formatar = (dt: Date) => {
     const y = dt.getFullYear();
@@ -341,7 +353,7 @@ export function calcularIntervaloSemana(dataReferencia: string): PeriodoAgenda {
 
   return {
     dataInicio: formatar(segunda),
-    dataFim: formatar(sexta)
+    dataFim: formatar(domingo)
   };
 }
 
@@ -457,17 +469,16 @@ export type JanelaAgenda = [number, number];
 
 export function resolverJanelasAgenda(data: string, jornada?: JornadaDia, excecao?: ExcecaoDia): JanelaAgenda[] {
   const dia = new Date(data + 'T12:00:00Z').getUTCDay();
-  let ativo = jornada ? Boolean(jornada.ativo) : dia > 0 && dia < 6;
-  let inicio = jornada?.horario_inicio || '08:00';
-  let fim = jornada?.horario_fim || '18:00';
+  const ativo = jornada ? Boolean(jornada.ativo) : dia > 0 && dia < 6;
+  const inicio = jornada?.horario_inicio || '08:00';
+  const fim = jornada?.horario_fim || '18:00';
   if (excecao?.tipo_excecao === 'Fechado') return [];
   if (excecao?.tipo_excecao === 'Horario_Especial') {
-    ativo = true;
-    inicio = excecao.horario_inicio || '';
-    fim = excecao.horario_fim || '';
-    if (!inicio || !fim) return [];
-    const ini = converterHorarioParaMinutos(inicio);
-    const end = converterHorarioParaMinutos(fim);
+    const inicioEsp = excecao.horario_inicio || '';
+    const fimEsp = excecao.horario_fim || '';
+    if (!inicioEsp || !fimEsp) return [];
+    const ini = converterHorarioParaMinutos(inicioEsp);
+    const end = converterHorarioParaMinutos(fimEsp);
     if (!Number.isFinite(ini) || !Number.isFinite(end) || ini >= end) return [];
     return [[ini, end]];
   }

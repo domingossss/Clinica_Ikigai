@@ -10,11 +10,17 @@ const raiz = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 dotenv.config({ path: path.join(raiz, 'backend/.env') });
 const esquema = process.env.DB_NAME || 'clinica_ikigai_db';
 if (!/^[a-zA-Z0-9_]+$/.test(esquema)) throw new Error('Nome do banco inválido.');
+const dbHost = (process.env.DB_HOST || '127.0.0.1').trim();
+const isLoopback = !dbHost || dbHost === '127.0.0.1' || dbHost === 'localhost' || dbHost === '::1';
+const exigirTls = process.env.DB_SSL === 'true' || (process.env.NODE_ENV === 'production' && !isLoopback && process.env.DB_SSL !== 'false');
 const conexao = await mysql.createConnection({
-  host: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 3306),
+  host: dbHost,
+  port: Number(process.env.DB_PORT || 3306),
   user: process.env.DB_ADMIN_USER || process.env.DB_USER,
   password: process.env.DB_ADMIN_PASS || process.env.DB_PASS || process.env.DB_PASSWORD,
-  database: esquema, multipleStatements: true,
+  database: esquema,
+  multipleStatements: true,
+  ...(exigirTls ? { ssl: { rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false' } } : {}),
 });
 
 const versaoBase = '2026-11-22-comunicacoes';
@@ -25,6 +31,8 @@ const versaoProntuarioELogin = '2026-11-24-prontuario-consulta-e-login-usuario';
 const versaoWhatsAppEtapa2 = '2026-11-24-whatsapp-etapa-2';
 const versaoAuditoriaHardening = '2026-11-24-auditoria-hardening-e-procedimentos-profissional';
 const versaoRemocaoViews = '2026-11-27-remocao-views-compatibilidade';
+const versaoConfirmacaoEmail = '2026-11-28-confirmacao-email-usuarios';
+const versaoIntegridadeAuditoria = '2026-11-29-integridade-auditoria-hardening';
 const trava = createHash('sha256').update(`ikigai:migracao:${esquema}`).digest('hex');
 
 async function colunas(tabela: string) {
@@ -65,7 +73,7 @@ async function migrarBase(schema: string) {
 
 async function criarTabelaDoSchema(
   schema: string,
-  tabela: 'paciente_evolucao' | 'revisao_clinica' | 'prontuario_consulta' | 'whatsapp_sessao_conversa' | 'whatsapp_evento_processado'
+  tabela: 'paciente_evolucao' | 'revisao_clinica' | 'prontuario_consulta' | 'whatsapp_sessao_conversa' | 'whatsapp_evento_processado' | 'token_acao_usuario'
 ) {
   const padrao = new RegExp(`^CREATE TABLE IF NOT EXISTS ${tabela} \\([\\s\\S]*?;\\r?$`, 'm');
   const definicao = schema.match(padrao)?.[0];
@@ -174,6 +182,153 @@ try {
   await aplicarVersao(versaoRemocaoViews, async () => {
     for (const view of ['agendamentos', 'bloqueios', 'categorias', 'pacientes', 'profissionais', 'servicos']) {
       await conexao.query(`DROP VIEW IF EXISTS ${view}`);
+    }
+  });
+  await aplicarVersao(versaoConfirmacaoEmail, async () => {
+    const usuarioCols = await colunas('usuario');
+    if (!usuarioCols.has('email_verificado')) {
+      await conexao.query('ALTER TABLE usuario ADD COLUMN email_verificado BOOLEAN NOT NULL DEFAULT FALSE AFTER email');
+    }
+    if (!usuarioCols.has('email_verificado_em')) {
+      await conexao.query('ALTER TABLE usuario ADD COLUMN email_verificado_em DATETIME NULL AFTER email_verificado');
+    }
+    if (usuarioCols.get('senha_hash')?.aceita_nulo === 'NO') {
+      await conexao.query('ALTER TABLE usuario MODIFY COLUMN senha_hash VARCHAR(255) NULL');
+    }
+    await criarTabelaDoSchema(schema, 'token_acao_usuario');
+    // Contas legadas que já possuem senha definida passam a ser consideradas verificadas para preservar o acesso.
+    await conexao.query(
+      `UPDATE usuario
+       SET email_verificado = 1,
+           email_verificado_em = COALESCE(email_verificado_em, criado_em)
+       WHERE senha_hash IS NOT NULL AND email_verificado = 0`
+    );
+  });
+  await aplicarVersao(versaoIntegridadeAuditoria, async () => {
+    // 1. Coluna explícita reserva_excepcional em agendamento + backfill
+    const agCols = await colunas('agendamento');
+    if (!agCols.has('reserva_excepcional')) {
+      await conexao.query('ALTER TABLE agendamento ADD COLUMN reserva_excepcional TINYINT(1) NOT NULL DEFAULT 0 AFTER checkin_recepcao');
+      await conexao.query(`
+        UPDATE agendamento a
+        SET a.reserva_excepcional = 1
+        WHERE EXISTS (
+          SELECT 1 FROM historico_status_agendamento criacao
+          WHERE criacao.id_agendamento = a.id_agendamento
+            AND criacao.tipo_evento = 'CRIACAO'
+            AND criacao.motivo = 'Reserva confirmada pelo profissional em dia fechado'
+            AND NOT EXISTS (
+              SELECT 1 FROM historico_status_agendamento mudanca
+              WHERE mudanca.id_agendamento = criacao.id_agendamento AND mudanca.tipo_evento = 'REAGENDAMENTO'
+            )
+        )
+      `);
+    }
+
+    // 2. Remover trigger redundante de histórico de status (a aplicação já grava transacionalmente)
+    await conexao.query('DROP TRIGGER IF EXISTS trg_agendamento_historico_status');
+
+    // 3. Trocar fk_prontuario_agendamento de ON DELETE CASCADE para ON DELETE RESTRICT e adicionar FKs ausentes
+    const [fksPront] = await conexao.query<mysql.RowDataPacket[]>(
+      `SELECT CONSTRAINT_NAME AS nome, DELETE_RULE AS delete_rule
+       FROM information_schema.REFERENTIAL_CONSTRAINTS
+       WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = 'prontuario_consulta'`,
+      [esquema]
+    );
+    const mapaFksPront = new Map(fksPront.map(r => [String(r.nome), String(r.delete_rule)]));
+    if (mapaFksPront.get('fk_prontuario_agendamento') === 'CASCADE') {
+      await conexao.query('ALTER TABLE prontuario_consulta DROP FOREIGN KEY fk_prontuario_agendamento');
+      await conexao.query(
+        'ALTER TABLE prontuario_consulta ADD CONSTRAINT fk_prontuario_agendamento FOREIGN KEY (id_agendamento) REFERENCES agendamento (id_agendamento) ON DELETE RESTRICT ON UPDATE CASCADE'
+      );
+    }
+    if (!mapaFksPront.has('fk_prontuario_paciente')) {
+      await conexao.query(
+        'ALTER TABLE prontuario_consulta ADD CONSTRAINT fk_prontuario_paciente FOREIGN KEY (paciente_uuid) REFERENCES paciente (uuid) ON DELETE RESTRICT ON UPDATE CASCADE'
+      );
+    }
+    if (!mapaFksPront.has('fk_prontuario_profissional')) {
+      await conexao.query(
+        'ALTER TABLE prontuario_consulta ADD CONSTRAINT fk_prontuario_profissional FOREIGN KEY (id_profissional) REFERENCES profissional (id_profissional) ON DELETE RESTRICT ON UPDATE CASCADE'
+      );
+    }
+    if (!mapaFksPront.has('fk_prontuario_autor')) {
+      await conexao.query(
+        'ALTER TABLE prontuario_consulta ADD CONSTRAINT fk_prontuario_autor FOREIGN KEY (autor_id) REFERENCES usuario (id_usuario) ON DELETE SET NULL ON UPDATE CASCADE'
+      );
+    }
+
+    // 4. Tabelas append-only de histórico de prontuário por consulta e auditoria de segurança (LGPD)
+    await conexao.query(`
+      CREATE TABLE IF NOT EXISTS prontuario_consulta_historico (
+        id_versao INT AUTO_INCREMENT PRIMARY KEY,
+        id_prontuario INT NOT NULL,
+        id_agendamento INT NOT NULL,
+        paciente_uuid VARCHAR(36) NOT NULL,
+        autor_id INT NULL,
+        autor_nome VARCHAR(150) NULL,
+        anterior JSON NULL,
+        posterior JSON NOT NULL,
+        registrado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_prontuario_hist_agendamento (id_agendamento, registrado_em),
+        INDEX idx_prontuario_hist_paciente (paciente_uuid, registrado_em)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+    await conexao.query(`
+      CREATE TABLE IF NOT EXISTS auditoria_seguranca (
+        id_auditoria BIGINT AUTO_INCREMENT PRIMARY KEY,
+        evento VARCHAR(60) NOT NULL,
+        ator_id INT NULL,
+        ator_perfil VARCHAR(20) NULL,
+        alvo_tipo VARCHAR(40) NULL,
+        alvo_id VARCHAR(64) NULL,
+        detalhes JSON NULL,
+        ip_origem VARCHAR(64) NULL,
+        criado_em DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_auditoria_evento_data (evento, criado_em),
+        INDEX idx_auditoria_ator (ator_id, criado_em)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // 5. Índices de desempenho faltantes (AUD-12)
+    const indicesExistentes = async (tabela: string) => {
+      const [rows] = await conexao.query<mysql.RowDataPacket[]>(
+        'SELECT DISTINCT INDEX_NAME AS nome FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+        [esquema, tabela]
+      );
+      return new Set(rows.map(r => String(r.nome)));
+    };
+    if (!(await indicesExistentes('agendamento')).has('idx_agendamento_dia_status')) {
+      await conexao.query('CREATE INDEX idx_agendamento_dia_status ON agendamento (data, status)');
+    }
+    if (!(await indicesExistentes('avaliacao_atendimento')).has('idx_avaliacao_data_resposta')) {
+      await conexao.query('CREATE INDEX idx_avaliacao_data_resposta ON avaliacao_atendimento (data_resposta)');
+    }
+    if (!(await indicesExistentes('whatsapp_sessao_conversa')).has('idx_whatsapp_sessao_atualizado')) {
+      await conexao.query('CREATE INDEX idx_whatsapp_sessao_atualizado ON whatsapp_sessao_conversa (atualizado_em)');
+    }
+    if (!(await indicesExistentes('sessao_usuario')).has('idx_sessao_usuario_expira')) {
+      await conexao.query('CREATE INDEX idx_sessao_usuario_expira ON sessao_usuario (expira_em)');
+    }
+  });
+  await aplicarVersao('2026-11-29-indices-performance-final', async () => {
+    const indicesExistentes = async (tabela: string) => {
+      const [rows] = await conexao.query<mysql.RowDataPacket[]>(
+        'SELECT DISTINCT INDEX_NAME AS nome FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?',
+        [esquema, tabela]
+      );
+      return new Set(rows.map(r => String(r.nome)));
+    };
+    const idxPaciente = await indicesExistentes('paciente');
+    if (!idxPaciente.has('idx_paciente_telefone')) {
+      await conexao.query('CREATE INDEX idx_paciente_telefone ON paciente (telefone)');
+    }
+    if (!idxPaciente.has('idx_paciente_criado_em')) {
+      await conexao.query('CREATE INDEX idx_paciente_criado_em ON paciente (criado_em)');
+    }
+    const idxAgendamento = await indicesExistentes('agendamento');
+    if (!idxAgendamento.has('idx_agendamento_escalonado')) {
+      await conexao.query('CREATE INDEX idx_agendamento_escalonado ON agendamento (escalonado_humano, data_hora_agendamento)');
     }
   });
   console.log('Estrutura atualizada. Dados existentes preservados.');

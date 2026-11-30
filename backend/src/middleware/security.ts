@@ -22,6 +22,22 @@ export function sanitizarTexto(input: string): string {
     .trim();
 }
 
+/**
+ * Sanitização específica para campos clínicos (anamnese, prescrição, evolução):
+ * remove tags HTML, protocolos perigosos e caracteres de controle, preservando
+ * sinais clínicos matemáticos como "PA < 120/80" e "T > 37,8".
+ */
+export function sanitizarTextoClinico(input: string): string {
+  if (!input || typeof input !== 'string') return '';
+  return input
+    .replace(/<\/?[a-z][^>]*>/gi, '')
+    .replace(/javascript:/gi, '')
+    .replace(/on\w+\s*=/gi, '')
+    // eslint-disable-next-line no-control-regex -- remoção intencional de caracteres de controle ASCII
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim();
+}
+
 // ============================================================================
 // VALIDACAO DE CPF (ALGORITMO OFICIAL DA RECEITA FEDERAL)
 // ============================================================================

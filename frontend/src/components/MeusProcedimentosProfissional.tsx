@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef, type FormEvent } from 'react';
 import Swal from 'sweetalert2';
 import { apiFetch, lerJsonSeguro } from '../api';
+import { useClinicUpdates } from '../services/clinicUpdates';
+import { parsePrecoBrl } from '../utils/parsePrecoBrl';
 import type { UsuarioSessao } from '../services/auth';
 
 interface ProcedimentoItem {
@@ -31,6 +33,7 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
   const [salvando, setSalvando] = useState(false);
   const [processandoId, setProcessandoId] = useState<number | null>(null);
   const envioRef = useRef(false);
+  const processandoRef = useRef<number | null>(null);
 
   // Formulário para vincular procedimento existente da clínica ou personalizar preço/duração próprios
   const [editandoId, setEditandoId] = useState<number | null>(null);
@@ -73,6 +76,8 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
     };
   }, [profId, recarregarDados]);
 
+  useClinicUpdates(() => { void recarregarDados(); }, ['servicos', 'profissionais', 'categorias']);
+
   function limparFormulario() {
     setEditandoId(null);
     setProcedimentoSelecionadoId('');
@@ -84,7 +89,8 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
     setEditandoId(p.id);
     setProcedimentoSelecionadoId(String(p.id));
     setDuracaoMinutos(String(p.duracao_minutos));
-    setPreco(Number(p.preco || 0).toFixed(2));
+    setPreco(Number(p.preco || 0).toFixed(2).replace('.', ','));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   async function handleSalvar(e: FormEvent) {
@@ -103,9 +109,9 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
       return;
     }
 
-    const precoVal = preco.trim() !== '' ? Number(preco.replace(',', '.')) : 0;
-    if (!Number.isFinite(precoVal) || precoVal < 0 || precoVal > 999999.99) {
-      onNotify?.('Informe um valor em R$ válido (entre 0 e 999.999,99).', 'error');
+    const precoVal = parsePrecoBrl(preco);
+    if (precoVal === null || precoVal > 999999.99) {
+      onNotify?.('Informe um valor em R$ válido (ex.: 250,00 ou 1.200,50).', 'error');
       return;
     }
 
@@ -148,7 +154,8 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
   }
 
   async function alternarStatusProcedimento(p: ProcedimentoItem) {
-    if (!profId || processandoId !== null) return;
+    if (!profId || processandoRef.current !== null || processandoId !== null) return;
+    processandoRef.current = p.id;
     const novoAtivo = !(p.ativo_profissional === undefined ? (p.ativo === 1 || p.ativo === true) : (p.ativo_profissional === 1 || p.ativo_profissional === true));
     setProcessandoId(p.id);
     try {
@@ -172,26 +179,28 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : 'Erro ao alterar status.', 'error');
     } finally {
+      processandoRef.current = null;
       setProcessandoId(null);
     }
   }
 
   async function desvincularProcedimento(p: ProcedimentoItem) {
-    if (!profId || processandoId !== null) return;
-    const confirmacao = await Swal.fire({
-      titleText: 'Remover procedimento da sua agenda?',
-      text: `"${p.nome}" deixará de aparecer nos seus novos agendamentos. Os demais profissionais da clínica não serão afetados.`,
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonText: 'Remover da minha agenda',
-      cancelButtonText: 'Cancelar',
-      confirmButtonColor: '#b91c1c',
-      focusCancel: true,
-    });
-    if (!confirmacao.isConfirmed) return;
-
-    setProcessandoId(p.id);
+    if (!profId || processandoRef.current !== null || processandoId !== null) return;
+    processandoRef.current = p.id;
     try {
+      const confirmacao = await Swal.fire({
+        titleText: 'Remover procedimento da sua agenda?',
+        text: `"${p.nome}" deixará de aparecer nos seus novos agendamentos. Os demais profissionais da clínica não serão afetados.`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Remover da minha agenda',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#b91c1c',
+        focusCancel: true,
+      });
+      if (!confirmacao.isConfirmed) return;
+
+      setProcessandoId(p.id);
       const res = await apiFetch(`/api/profissionais/${profId}/procedimentos/${p.id}`, {
         method: 'DELETE',
       });
@@ -206,6 +215,7 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : 'Erro ao remover procedimento.', 'error');
     } finally {
+      processandoRef.current = null;
       setProcessandoId(null);
     }
   }
@@ -270,7 +280,7 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
                     const escolhido = disponiveisParaVincular.find(p => String(p.id) === idStr);
                     if (escolhido) {
                       setDuracaoMinutos(String(escolhido.duracao_minutos || 60));
-                      setPreco(Number(escolhido.preco || 0).toFixed(2));
+                      setPreco(Number(escolhido.preco || 0).toFixed(2).replace('.', ','));
                     }
                   }}
                   className="w-full px-3 py-2 rounded-xl border border-gray/25 text-xs text-dark bg-white focus:outline-none focus:ring-2 focus:ring-primary/30"
@@ -318,17 +328,16 @@ export default function MeusProcedimentosProfissional({ usuario, onUpdated, onNo
 
               <div>
                 <label htmlFor="meus-proc-preco" className="block text-xs font-bold text-dark mb-1">
-                  Meu valor (R$)
+                  Meu valor (R$) *
                 </label>
                 <input
                   id="meus-proc-preco"
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  max="999999.99"
+                  type="text"
+                  inputMode="decimal"
+                  required
                   value={preco}
                   onChange={e => setPreco(e.target.value)}
-                  placeholder="Ex.: 250.00"
+                  placeholder="Ex.: 250,00"
                   className="w-full px-3 py-2 rounded-xl border border-gray/25 text-xs text-dark focus:outline-none focus:ring-2 focus:ring-primary/30"
                 />
               </div>

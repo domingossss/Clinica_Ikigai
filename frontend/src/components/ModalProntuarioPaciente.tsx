@@ -1,6 +1,12 @@
 import { useState, useEffect, useCallback, useRef, useMemo, type FormEvent } from 'react';
 import Swal from 'sweetalert2';
 import { apiFetch, lerJsonSeguro } from '../api';
+import {
+  chaveRascunhoProntuario,
+  lerRascunhoProntuario,
+  limparRascunhoProntuario,
+  salvarRascunhoProntuario,
+} from '../utils/rascunhoProntuario';
 import { useDialogAcessivel } from '../hooks/useDialogAcessivel';
 import { obterDataClinicaISO } from '../utils/formatacao';
 
@@ -65,6 +71,7 @@ interface Props {
   onClose: () => void;
   pacienteId: string;
   pacienteNome?: string;
+  usuarioId?: number | null;
   agendamentoInicialId?: number | null;
   statusAgendamentoAtual?: string;
   transicoesPermitidas?: string[];
@@ -83,29 +90,6 @@ function formatarDataBR(dataStr?: string | null): string {
   if (partes.length !== 3) return dataStr;
   const [y, m, d] = partes;
   return `${d}/${m}/${y}`;
-}
-
-function chaveRascunho(pacienteId: string, consultaId: number | null): string {
-  return `ikigai:rascunho-prontuario:${pacienteId}:${consultaId ?? 'geral'}`;
-}
-
-function lerRascunho(chave: string): Partial<SnapshotFormulario> | null {
-  try {
-    const bruto = sessionStorage.getItem(chave);
-    if (!bruto) return null;
-    const parsed = JSON.parse(bruto);
-    return parsed && typeof parsed === 'object' ? (parsed as Partial<SnapshotFormulario>) : null;
-  } catch {
-    return null;
-  }
-}
-
-function limparRascunho(chave: string) {
-  try {
-    sessionStorage.removeItem(chave);
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function criarSnapshot(
@@ -134,6 +118,7 @@ export default function ModalProntuarioPaciente({
   onClose,
   pacienteId,
   pacienteNome,
+  usuarioId,
   agendamentoInicialId,
   statusAgendamentoAtual,
   transicoesPermitidas = [],
@@ -185,7 +170,7 @@ export default function ModalProntuarioPaciente({
   const aplicarFormulario = useCallback(
     (base: SnapshotFormulario, pacId: string, consultaId: number | null) => {
       setSnapshotInicial(base);
-      const rascunho = lerRascunho(chaveRascunho(pacId, consultaId));
+      const rascunho = lerRascunhoProntuario<SnapshotFormulario>(chaveRascunhoProntuario(usuarioId, pacId, consultaId));
       const fonte = rascunho ? { ...base, ...rascunho } : base;
       setRascunhoRestaurado(Boolean(rascunho));
 
@@ -203,7 +188,7 @@ export default function ModalProntuarioPaciente({
       setEvolucao(fonte.evolucao);
       setExamesLaudos(fonte.examesLaudos);
     },
-    []
+    [usuarioId]
   );
 
   const estadoAtualForm = useMemo<SnapshotFormulario>(
@@ -246,20 +231,19 @@ export default function ModalProntuarioPaciente({
     );
   }, [estadoAtualForm, snapshotInicial]);
 
-  // Salva rascunho localmente enquanto houver alterações não salvas
+  // Salva rascunho localmente com debounce de 400ms e escopo por usuário
   useEffect(() => {
     if (!isOpen || !pacienteId || carregando || !snapshotInicial) return;
-    const chave = chaveRascunho(pacienteId, consultaSelecionadaId);
-    if (temAlteracoesNaoSalvas) {
-      try {
-        sessionStorage.setItem(chave, JSON.stringify(estadoAtualForm));
-      } catch {
-        // ignore quota errors
-      }
-    } else {
-      limparRascunho(chave);
+    const chave = chaveRascunhoProntuario(usuarioId, pacienteId, consultaSelecionadaId);
+    if (!temAlteracoesNaoSalvas) {
+      limparRascunhoProntuario(chave);
+      return;
     }
-  }, [isOpen, pacienteId, consultaSelecionadaId, carregando, snapshotInicial, temAlteracoesNaoSalvas, estadoAtualForm]);
+    const timer = window.setTimeout(() => {
+      salvarRascunhoProntuario(chave, estadoAtualForm);
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, usuarioId, pacienteId, consultaSelecionadaId, carregando, snapshotInicial, temAlteracoesNaoSalvas, estadoAtualForm]);
 
   // Alerta ao fechar/atualizar a aba do navegador com rascunho pendente
   useEffect(() => {
@@ -353,6 +337,7 @@ export default function ModalProntuarioPaciente({
   const consultaAtiva = linhaDoTempo.find(c => Number(c.id) === Number(consultaSelecionadaId));
 
   async function selecionarConsultaNaLinhaDoTempo(consulta: ConsultaLinhaTempo) {
+    if (salvando || envioRef.current) return;
     if (Number(consulta.id) === Number(consultaSelecionadaId)) return;
     if (temAlteracoesNaoSalvas) {
       const confirmacao = await Swal.fire({
@@ -458,7 +443,7 @@ export default function ModalProntuarioPaciente({
         throw new Error(json?.erro || 'Não foi possível salvar o prontuário.');
       }
 
-      limparRascunho(chaveRascunho(pacienteId, consultaSelecionadaId));
+      limparRascunhoProntuario(chaveRascunhoProntuario(usuarioId, pacienteId, consultaSelecionadaId));
       setRascunhoRestaurado(false);
       if (typeof json.dados?.versao === 'number') {
         const novaVersao = json.dados.versao;
@@ -516,8 +501,9 @@ export default function ModalProntuarioPaciente({
 
           <button
             type="button"
+            disabled={salvando}
             onClick={() => void tentarFechar()}
-            className="text-white/80 hover:text-white p-1.5 rounded-xl hover:bg-white/10 transition-colors cursor-pointer"
+            className="text-white/80 hover:text-white p-1.5 rounded-xl hover:bg-white/10 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
             aria-label="Fechar prontuário"
           >
             <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -526,8 +512,8 @@ export default function ModalProntuarioPaciente({
           </button>
         </div>
 
-        {/* Barra de Ações Rápidas do Atendimento da Grade */}
-        {onAtualizarStatus && (
+        {/* Barra de Ações Rápidas — exibida somente quando a consulta ativa corresponde à da Grade */}
+        {onAtualizarStatus && (!agendamentoInicialId || Number(consultaSelecionadaId) === Number(agendamentoInicialId)) && (
           <div className="px-6 py-3 bg-light-gray/60 border-b border-gray/15 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs">
               <span className="font-bold text-dark">Status desta consulta na Grade:</span>
@@ -584,7 +570,7 @@ export default function ModalProntuarioPaciente({
                   <button
                     type="button"
                     onClick={() => {
-                      limparRascunho(chaveRascunho(pacienteId, consultaSelecionadaId));
+                      limparRascunhoProntuario(chaveRascunhoProntuario(usuarioId, pacienteId, consultaSelecionadaId));
                       aplicarFormulario(criarSnapshot(consultaAtiva, paciente), pacienteId, consultaSelecionadaId);
                     }}
                     className="font-bold underline cursor-pointer"
@@ -601,7 +587,7 @@ export default function ModalProntuarioPaciente({
                     <button
                       type="button"
                       onClick={() => {
-                        limparRascunho(chaveRascunho(pacienteId, consultaSelecionadaId));
+                        limparRascunhoProntuario(chaveRascunhoProntuario(usuarioId, pacienteId, consultaSelecionadaId));
                         setConflitoVersao(false);
                         setRecarregarSeq(seq => seq + 1);
                       }}
@@ -636,8 +622,9 @@ export default function ModalProntuarioPaciente({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                   <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-bold text-gray mb-1">Nome Completo</label>
+                    <label htmlFor="prontuario-nome" className="block text-[11px] font-bold text-gray mb-1">Nome Completo</label>
                     <input
+                      id="prontuario-nome"
                       type="text"
                       disabled
                       value={paciente?.nome_completo || ''}
@@ -645,8 +632,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-dark mb-1">Data de Nascimento</label>
+                    <label htmlFor="prontuario-nascimento" className="block text-[11px] font-bold text-dark mb-1">Data de Nascimento</label>
                     <input
+                      id="prontuario-nascimento"
                       type="date"
                       disabled={somenteClinico}
                       max={hojeClinica}
@@ -656,8 +644,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-dark mb-1">Sexo</label>
+                    <label htmlFor="prontuario-sexo" className="block text-[11px] font-bold text-dark mb-1">Sexo</label>
                     <select
+                      id="prontuario-sexo"
                       disabled={somenteClinico}
                       value={sexo}
                       onChange={e => setSexo(e.target.value)}
@@ -669,8 +658,9 @@ export default function ModalProntuarioPaciente({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-dark mb-1">Número de RG</label>
+                    <label htmlFor="prontuario-rg" className="block text-[11px] font-bold text-dark mb-1">Número de RG</label>
                     <input
+                      id="prontuario-rg"
                       type="text"
                       disabled={somenteClinico}
                       maxLength={30}
@@ -681,8 +671,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-dark mb-1">Naturalidade</label>
+                    <label htmlFor="prontuario-naturalidade" className="block text-[11px] font-bold text-dark mb-1">Naturalidade</label>
                     <input
+                      id="prontuario-naturalidade"
                       type="text"
                       disabled={somenteClinico}
                       maxLength={100}
@@ -693,8 +684,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-bold text-dark mb-1">Filiação</label>
+                    <label htmlFor="prontuario-filiacao" className="block text-[11px] font-bold text-dark mb-1">Filiação</label>
                     <input
+                      id="prontuario-filiacao"
                       type="text"
                       disabled={somenteClinico}
                       maxLength={150}
@@ -705,8 +697,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-gray mb-1">Telefones</label>
+                    <label htmlFor="prontuario-telefones" className="block text-[11px] font-bold text-gray mb-1">Telefones</label>
                     <input
+                      id="prontuario-telefones"
                       type="text"
                       disabled
                       value={paciente?.telefone || paciente?.whatsapp || 'Não informado'}
@@ -714,8 +707,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-bold text-dark mb-1">Endereço</label>
+                    <label htmlFor="prontuario-endereco" className="block text-[11px] font-bold text-dark mb-1">Endereço</label>
                     <input
+                      id="prontuario-endereco"
                       type="text"
                       disabled={somenteClinico}
                       maxLength={255}
@@ -726,8 +720,9 @@ export default function ModalProntuarioPaciente({
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-dark mb-1">Etapa do Tratamento</label>
+                    <label htmlFor="prontuario-etapa" className="block text-[11px] font-bold text-dark mb-1">Etapa do Tratamento</label>
                     <select
+                      id="prontuario-etapa"
                       value={etapaTratamento}
                       onChange={e => setEtapaTratamento(e.target.value)}
                       className="w-full px-3 py-1.5 rounded-lg border border-gray/25 bg-white text-dark font-semibold"
@@ -887,13 +882,13 @@ export default function ModalProntuarioPaciente({
 
               <div className="pt-2 space-y-2 sticky bottom-0 bg-white py-3 border-t border-gray/15">
                 {erro && (
-                  <div role="alert" className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-red-700">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-red-700">
                     <span>{erro}</span>
                     {conflitoVersao && (
                       <button
                         type="button"
                         onClick={() => {
-                          limparRascunho(chaveRascunho(pacienteId, consultaSelecionadaId));
+                          limparRascunhoProntuario(chaveRascunhoProntuario(usuarioId, pacienteId, consultaSelecionadaId));
                           setConflitoVersao(false);
                           setRecarregarSeq(seq => seq + 1);
                         }}
@@ -905,15 +900,16 @@ export default function ModalProntuarioPaciente({
                   </div>
                 )}
                 {mensagemSucesso && (
-                  <p role="status" className="text-xs font-semibold text-emerald-700">
+                  <p className="text-xs font-semibold text-emerald-700">
                     ✓ {mensagemSucesso}
                   </p>
                 )}
                 <div className="flex items-center justify-end gap-3">
                   <button
                     type="button"
+                    disabled={salvando}
                     onClick={() => void tentarFechar()}
-                    className="px-4 py-2.5 rounded-xl border border-gray/25 text-xs font-bold text-gray hover:text-dark hover:bg-light-gray cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl border border-gray/25 text-xs font-bold text-gray hover:text-dark hover:bg-light-gray cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                   >
                     Fechar
                   </button>
@@ -974,9 +970,10 @@ export default function ModalProntuarioPaciente({
 
                         <button
                           type="button"
+                          disabled={salvando}
                           onClick={() => void selecionarConsultaNaLinhaDoTempo(item)}
                           aria-pressed={isSelecionada}
-                          className={`w-full text-left p-4 rounded-xl border transition-all cursor-pointer space-y-2.5 focus:outline-none focus:ring-2 focus:ring-primary/40 ${
+                          className={`w-full text-left p-4 rounded-xl border transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed space-y-2.5 focus:outline-none focus:ring-2 focus:ring-primary/40 ${
                             isSelecionada
                               ? 'bg-primary/5 border-primary shadow-sm ring-1 ring-primary/30'
                               : 'bg-white border-gray/15 hover:border-primary/40 hover:bg-light-gray/20'
@@ -1014,39 +1011,39 @@ export default function ModalProntuarioPaciente({
                           </div>
 
                           {temProntuario ? (
-                            <div className="pt-2 border-t border-gray/15 space-y-1.5 text-[11px]">
+                            <div className="pt-2 border-t border-gray/15 space-y-1.5 text-[11px] break-words">
                               {item.anamnese && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Anamnese:</strong>{' '}
                                   <span className="text-dark">{item.anamnese}</span>
                                 </div>
                               )}
                               {item.exame_fisico && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Exame Físico:</strong>{' '}
                                   <span className="text-dark">{item.exame_fisico}</span>
                                 </div>
                               )}
                               {item.hipoteses_diagnosticas && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Diagnóstico:</strong>{' '}
                                   <span className="text-dark">{item.hipoteses_diagnosticas}</span>
                                 </div>
                               )}
                               {item.prescricoes && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Prescrições:</strong>{' '}
                                   <span className="text-dark">{item.prescricoes}</span>
                                 </div>
                               )}
                               {item.evolucao && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Evolução:</strong>{' '}
                                   <span className="text-dark">{item.evolucao}</span>
                                 </div>
                               )}
                               {item.exames_laudos && (
-                                <div>
+                                <div className="line-clamp-3">
                                   <strong className="text-primary-dark">Exames e Laudos:</strong>{' '}
                                   <span className="text-dark">{item.exames_laudos}</span>
                                 </div>

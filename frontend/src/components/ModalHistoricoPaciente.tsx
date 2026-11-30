@@ -1,5 +1,5 @@
 import { useDialogAcessivel } from '../hooks/useDialogAcessivel';
-import { apiFetch } from '../api';
+import { apiFetch, lerJsonSeguro } from '../api';
 import { useClinicUpdates } from '../services/clinicUpdates';
 import { useState, useEffect, useCallback, useRef } from 'react';
 
@@ -108,11 +108,7 @@ function HistoricoPaciente({
 
     return apiFetch(`/api/pacientes/${encodeURIComponent(pacienteId)}/historico?ordem=${ordem}`, { signal: controller.signal }).then(async res => {
       
-      let data: { sucesso?: boolean; erro?: string; dados?: { paciente: PacienteHistoricoInfo; historico: AtendimentoHistorico[] } } | null = null;
-      const contentType = res.headers.get('content-type');
-      if (contentType && contentType.includes('application/json')) {
-        data = await res.json();
-      }
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: { paciente: PacienteHistoricoInfo; historico: AtendimentoHistorico[] } }>(res);
 
       if (!res.ok) {
         throw new Error(data?.erro || `Erro HTTP ${res.status}: Não foi possível obter o histórico do paciente.`);
@@ -249,6 +245,7 @@ function HistoricoPaciente({
                 Todos ({totalAtendimentos})
               </button>
               <button
+                type="button"
                 onClick={() => setFiltroStatus('REALIZADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'REALIZADOS'
@@ -259,6 +256,7 @@ function HistoricoPaciente({
                 Realizados ({totalRealizados})
               </button>
               <button
+                type="button"
                 onClick={() => setFiltroStatus('AGENDADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'AGENDADOS'
@@ -269,6 +267,7 @@ function HistoricoPaciente({
                 Futuros ({totalFuturos})
               </button>
               <button
+                type="button"
                 onClick={() => setFiltroStatus('CANCELADOS')}
                 className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer ${
                   filtroStatus === 'CANCELADOS'
@@ -284,11 +283,12 @@ function HistoricoPaciente({
             <div className="flex items-center gap-2">
               <span className="text-gray text-[11px] font-bold">Ordem cronológica:</span>
               <button
+                type="button"
                 onClick={() => setOrdem(prev => (prev === 'DESC' ? 'ASC' : 'DESC'))}
                 className="flex items-center gap-1.5 px-3 py-1 bg-white hover:bg-light-gray rounded-lg border border-gray/15 font-bold text-dark transition-all shadow-sm cursor-pointer"
                 title="Clique para alternar entre ordem mais recente ou mais antiga"
               >
-                <svg className="w-3.5 h-3.5 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-3.5 h-3.5 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   {ordem === 'DESC' ? (
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4h13M3 8h9m-9 4h6m4 0l4-4m0 0l4 4m-4-4v12" />
                   ) : (
@@ -306,7 +306,7 @@ function HistoricoPaciente({
           
           {/* ESTADO: CARREGANDO */}
           {carregando && (
-            <div className="py-16 flex flex-col items-center justify-center gap-3">
+            <div role="status" className="py-16 flex flex-col items-center justify-center gap-3">
               <span className="inline-block h-8 w-8 animate-spin rounded-full border-3 border-primary border-t-transparent" />
               <p className="text-xs font-bold text-gray animate-pulse">
                 Carregando histórico do paciente...
@@ -316,8 +316,8 @@ function HistoricoPaciente({
 
           {/* ESTADO: ERRO */}
           {!carregando && erro && (
-            <div className="py-12 px-6 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col items-center text-center gap-3">
-              <div className="h-10 w-10 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center font-bold text-lg">
+            <div role="alert" className="py-12 px-6 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col items-center text-center gap-3">
+              <div className="h-10 w-10 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center font-bold text-lg" aria-hidden="true">
                 !
               </div>
               <div>
@@ -325,6 +325,7 @@ function HistoricoPaciente({
                 <p className="text-xs text-rose-600 mt-1 max-w-md">{erro}</p>
               </div>
               <button
+                type="button"
                 onClick={() => { void carregarHistorico(); }}
                 className="mt-2 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm cursor-pointer"
               >

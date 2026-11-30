@@ -8,6 +8,8 @@ import ModalHistoricoPaciente from './ModalHistoricoPaciente';
 import ModalHistoricoAgendamento from './ModalHistoricoAgendamento';
 import ModalMinhaJornada, { type DiaJornada } from './ModalMinhaJornada';
 import ModalProntuarioPaciente from './ModalProntuarioPaciente';
+import ModalReagendarAgendamento from './ModalReagendarAgendamento';
+import ModalBloqueioHorario from './ModalBloqueioHorario';
 import type { UsuarioSessao } from '../services/auth';
 
 
@@ -242,6 +244,10 @@ export default function GradeAgenda({
 
   // Popup de detalhes/status do agendamento
   const [agendamentoSelecionado, setAgendamentoSelecionado] = useState<AgendamentoDia | null>(null);
+  const agendamentoSelecionadoRef = useRef<AgendamentoDia | null>(null);
+  useEffect(() => {
+    agendamentoSelecionadoRef.current = agendamentoSelecionado;
+  }, [agendamentoSelecionado]);
   const [prontuarioAberto, setProntuarioAberto] = useState<{
     pacienteId: string;
     pacienteNome: string;
@@ -359,7 +365,14 @@ export default function GradeAgenda({
       setJanelasAgenda(listaJanelas);
       setAgendamentos(listaAgendamentos);
       setBloqueios(listaBloqueios);
-      setAgendamentoSelecionado(prev => prev ? listaAgendamentos.find(item => item.id === prev.id) || null : null);
+      const prevSel = agendamentoSelecionadoRef.current;
+      const proxSel = prevSel ? listaAgendamentos.find(item => item.id === prevSel.id) || null : null;
+      setAgendamentoSelecionado(proxSel);
+      if (prevSel && !proxSel) {
+        setIsReagendarModalOpen(false);
+        setIsHistoricoAgendamentoOpen(false);
+        setIsHistoricoModalOpen(false);
+      }
       setBloqueioSelecionado(prev => prev ? listaBloqueios.find(item => item.id === prev.id) || null : null);
       setResumoProfissional(profId ? agenda.resumo || null : null);
     }).catch((error: unknown) => {
@@ -645,9 +658,9 @@ export default function GradeAgenda({
 
     try {
       const res = await apiFetch(`/api/profissionais/${profId}/jornada`, { signal: consulta.signal });
-      const json = await res.json();
-      if (!res.ok || !json.sucesso || !Array.isArray(json.dados) || !json.dados.length) {
-        throw new Error(json.erro || 'Não foi possível carregar sua jornada.');
+      const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: DiaJornada[] }>(res);
+      if (!res.ok || !json?.sucesso || !Array.isArray(json.dados) || !json.dados.length) {
+        throw new Error(json?.erro || 'Não foi possível carregar sua jornada.');
       }
       if (consulta.signal.aborted) return;
       setJornadaDias(json.dados);
@@ -695,9 +708,9 @@ export default function GradeAgenda({
           })),
         }),
       });
-      const json = await res.json();
-      if (!res.ok || !json.sucesso) {
-        throw new Error(json.erro || 'Falha ao salvar jornada de trabalho.');
+      const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
+      if (!res.ok || !json?.sucesso) {
+        throw new Error(json?.erro || 'Falha ao salvar jornada de trabalho.');
       }
 
       setMensagemSucesso('Sua jornada de trabalho foi atualizada com sucesso!');
@@ -1568,10 +1581,12 @@ export default function GradeAgenda({
               </div>
             </div>
             <button
+              type="button"
+              aria-label="Fechar detalhes do bloqueio"
               onClick={() => setBloqueioSelecionado(null)}
-              className="text-white/70 hover:text-white transition-colors"
+              className="text-white/70 hover:text-white transition-colors cursor-pointer"
             >
-              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
               </svg>
             </button>
@@ -1604,11 +1619,12 @@ export default function GradeAgenda({
               (usuarioLogado.profissional_id &&
                 Number(bloqueioSelecionado.profissional_id) === Number(usuarioLogado.profissional_id))) ? (
               <button
+                type="button"
                 disabled={removendoBloqueio}
                 onClick={() => handleRemoverBloqueio(bloqueioSelecionado.id)}
-                className="w-full py-2.5 px-3 rounded-xl text-xs font-bold border border-red-300 bg-red-50 text-red-700 hover:bg-red-100 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
+                className="w-full py-2.5 px-3 rounded-xl text-xs font-bold border border-red-300 bg-red-50 text-red-700 hover:bg-red-100 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
               >
-                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                 </svg>
                 <span>{removendoBloqueio ? 'Removendo...' : 'Desbloquear Horário (Liberar)'}</span>
@@ -1624,260 +1640,53 @@ export default function GradeAgenda({
 
       {/* Modal de Reagendamento (IK-85) */}
       {isReagendarModalOpen && agendamentoSelecionado && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={e => {
-            if (e.target === e.currentTarget && !reagendando) setIsReagendarModalOpen(false);
-          }}
-        >
-          <div
-            ref={dialogoReagendarRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Reagendar Atendimento"
-            tabIndex={-1}
-            className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-gray/10 animate-in fade-in zoom-in-95 duration-200 focus:outline-none"
-          >
-            <div className="bg-primary text-white px-6 py-4 flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-bold">Reagendar Atendimento</h3>
-                <p className="text-xs text-white/80 mt-0.5">Selecione nova data e horário para a consulta</p>
-              </div>
-              <button
-                type="button"
-                aria-label="Fechar reagendamento"
-                onClick={() => setIsReagendarModalOpen(false)}
-                className="text-white/80 hover:text-white cursor-pointer"
-              >
-                <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-
-            <form onSubmit={handleConfirmarReagendamento} className="p-6 space-y-4">
-              {reagendarErro && (
-                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
-                  {reagendarErro}
-                </div>
-              )}
-
-              {/* Informações atuais do atendimento */}
-              <div className="bg-light-gray rounded-xl p-3 text-xs space-y-1">
-                <p><span className="text-gray">Paciente:</span> <strong>{agendamentoSelecionado.paciente_nome}</strong></p>
-                <p><span className="text-gray">Profissional:</span> <strong>{agendamentoSelecionado.profissional_nome}</strong></p>
-                <p><span className="text-gray">Serviço:</span> <strong>{agendamentoSelecionado.servico_nome}</strong> ({agendamentoSelecionado.duracao_minutos} min)</p>
-                <p><span className="text-gray">Horário Atual:</span> <strong>{agendamentoSelecionado.horario_inicio} às {agendamentoSelecionado.horario_fim}</strong></p>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Nova Data</label>
-                <input
-                  type="date"
-                  required
-                  value={reagendarData}
-                  onChange={e => setReagendarData(e.target.value)}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
-                />
-                <span className="text-[10px] text-gray mt-1 block">Conforme jornada e exceções cadastradas</span>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Novo Horário de Início</label>
-                <select
-                  disabled={slotsReagendamento.length === 0}
-                  value={horarioReagendamentoEfetivo}
-                  onChange={e => setReagendarHorario(e.target.value)}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white disabled:bg-gray-100 disabled:text-gray-500"
-                >
-                  {slotsReagendamento.length === 0 ? (
-                    <option value="">Sem horários disponíveis nesta data</option>
-                  ) : (
-                    slotsReagendamento.map(s => (
-                      <option key={s} value={s}>{s}</option>
-                    ))
-                  )}
-                </select>
-                <span className="text-[10px] text-gray mt-1 block">
-                  {janelasReagendamento && janelasReagendamento.length === 0
-                    ? 'Atenção: não há expediente configurado para este profissional nesta data.'
-                    : 'Conforme jornada e exceções cadastradas'}
-                </span>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Motivo do Reagendamento (Opcional)</label>
-                <input
-                  type="text"
-                  maxLength={255}
-                  placeholder="Ex: Pedido do paciente, imprevisto..."
-                  value={reagendarMotivo}
-                  onChange={e => setReagendarMotivo(e.target.value)}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
-                />
-              </div>
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsReagendarModalOpen(false)}
-                  className="flex-1 py-2.5 px-4 rounded-xl border border-gray/20 text-xs font-bold text-gray hover:bg-light-gray cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={reagendando || !horarioReagendamentoEfetivo}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-primary text-white text-xs font-bold hover:bg-primary-dark transition-all disabled:opacity-50 cursor-pointer"
-                >
-                  {reagendando ? 'Validando...' : 'Confirmar Reagendamento'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <ModalReagendarAgendamento
+          dialogoRef={dialogoReagendarRef}
+          agendamento={agendamentoSelecionado}
+          reagendarErro={reagendarErro}
+          reagendarData={reagendarData}
+          onChangeData={setReagendarData}
+          slotsReagendamento={slotsReagendamento}
+          horarioReagendamentoEfetivo={horarioReagendamentoEfetivo}
+          onChangeHorario={setReagendarHorario}
+          janelasReagendamento={janelasReagendamento}
+          reagendarMotivo={reagendarMotivo}
+          onChangeMotivo={setReagendarMotivo}
+          reagendando={reagendando}
+          onFechar={() => setIsReagendarModalOpen(false)}
+          onSubmit={handleConfirmarReagendamento}
+        />
       )}
 
       {/* Modal de Criar Bloqueio de Horário (IK-87) */}
       {isBloquearModalOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={e => {
-            if (e.target === e.currentTarget && !bloqueando) setIsBloquearModalOpen(false);
+        <ModalBloqueioHorario
+          dialogoRef={dialogoBloquearRef}
+          usuarioLogado={usuarioLogado}
+          profissionais={profissionais}
+          bloqueioErro={bloqueioErro}
+          bloqueioProfissionalId={bloqueioProfissionalId}
+          onChangeProfissionalId={setBloqueioProfissionalId}
+          bloqueioData={bloqueioData}
+          onChangeData={setBloqueioData}
+          bloqueioInicio={bloqueioInicio}
+          onChangeInicio={novoInicio => {
+            setBloqueioInicio(novoInicio);
+            if (timeToMinutes(bloqueioFim) <= timeToMinutes(novoInicio)) {
+              const proximo = slotsFimBase.find(s => timeToMinutes(s) > timeToMinutes(novoInicio));
+              if (proximo) setBloqueioFim(proximo);
+            }
           }}
-        >
-          <div
-            ref={dialogoBloquearRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Bloquear Horário na Agenda"
-            tabIndex={-1}
-            className="bg-white rounded-2xl max-w-md w-full max-h-[90vh] overflow-y-auto shadow-2xl border border-gray/10 animate-in fade-in zoom-in-95 duration-200 focus:outline-none"
-          >
-            <div className="bg-gray-800 text-white px-6 py-4 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="text-lg">🔒</span>
-                <div>
-                  <h3 className="text-base font-bold">Bloquear Horário na Agenda</h3>
-                  <p className="text-xs text-white/80 mt-0.5">Impede novos atendimentos no intervalo selecionado</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label="Fechar bloqueio de horário"
-                onClick={() => setIsBloquearModalOpen(false)}
-                className="text-white/80 hover:text-white cursor-pointer"
-              >
-                <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-                </svg>
-              </button>
-            </div>
-
-            <form onSubmit={handleCriarBloqueio} className="p-6 space-y-4">
-              {bloqueioErro && (
-                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700">
-                  {bloqueioErro}
-                </div>
-              )}
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Profissional</label>
-                <select
-                  required
-                  disabled={usuarioLogado?.perfil === 'PROFISSIONAL' && Boolean(usuarioLogado.profissional_id)}
-                  value={bloqueioProfissionalId}
-                  onChange={e => setBloqueioProfissionalId(Number(e.target.value))}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-gray-400 bg-white disabled:bg-gray-100 disabled:text-gray-600"
-                >
-                  {profissionais.map(p => (
-                    <option key={p.id} value={p.id}>{p.nome} {p.especialidade ? `(${p.especialidade})` : ''}</option>
-                  ))}
-                </select>
-                {usuarioLogado?.perfil === 'PROFISSIONAL' && (
-                  <span className="text-[10px] text-gray mt-1 block">
-                    Vinculado automaticamente à sua própria agenda profissional.
-                  </span>
-                )}
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Data</label>
-                <input
-                  type="date"
-                  required
-                  value={bloqueioData}
-                  onChange={e => setBloqueioData(e.target.value)}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-gray-400 bg-white"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-dark mb-1">Horário Início</label>
-                  <select
-                    value={bloqueioInicio}
-                    onChange={e => {
-                      const novoInicio = e.target.value;
-                      setBloqueioInicio(novoInicio);
-                      if (timeToMinutes(bloqueioFim) <= timeToMinutes(novoInicio)) {
-                        const proximo = slotsFimBase.find(s => timeToMinutes(s) > timeToMinutes(novoInicio));
-                        if (proximo) setBloqueioFim(proximo);
-                      }
-                    }}
-                    className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-gray-400 bg-white"
-                  >
-                    {slots.map(s => (
-                      <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-dark mb-1">Horário Término</label>
-                  <select
-                    value={slotsFimBloqueio.includes(bloqueioFim) ? bloqueioFim : (slotsFimBloqueio[0] || bloqueioFim)}
-                    onChange={e => setBloqueioFim(e.target.value)}
-                    className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-gray-400 bg-white"
-                  >
-                    {slotsFimBloqueio.map(s => (
-                      <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-dark mb-1">Motivo do Bloqueio</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={200}
-                  placeholder="Ex: Almoço, Reunião de Equipe, Manutenção..."
-                  value={bloqueioMotivo}
-                  onChange={e => setBloqueioMotivo(e.target.value)}
-                  className="w-full text-xs border border-gray/20 rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-gray-400 bg-white"
-                />
-              </div>
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsBloquearModalOpen(false)}
-                  className="flex-1 py-2.5 px-4 rounded-xl border border-gray/20 text-xs font-bold text-gray hover:bg-light-gray cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={bloqueando}
-                  className="flex-1 py-2.5 px-4 rounded-xl bg-gray-800 text-white text-xs font-bold hover:bg-gray-700 transition-all disabled:opacity-50 cursor-pointer"
-                >
-                  {bloqueando ? 'Criando Bloqueio...' : 'Confirmar Bloqueio'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+          bloqueioFim={bloqueioFim}
+          onChangeFim={setBloqueioFim}
+          slotsInicio={slots}
+          slotsFimBloqueio={slotsFimBloqueio}
+          bloqueioMotivo={bloqueioMotivo}
+          onChangeMotivo={setBloqueioMotivo}
+          bloqueando={bloqueando}
+          onFechar={() => setIsBloquearModalOpen(false)}
+          onSubmit={handleCriarBloqueio}
+        />
       )}
 
       {isJornadaModalOpen && (
@@ -1920,6 +1729,7 @@ export default function GradeAgenda({
           onClose={() => setProntuarioAberto(null)}
           pacienteId={prontuarioAberto.pacienteId}
           pacienteNome={prontuarioAberto.pacienteNome}
+          usuarioId={usuarioLogado?.id}
           agendamentoInicialId={prontuarioAberto.agendamentoId}
           statusAgendamentoAtual={agAtualProntuario?.status}
           transicoesPermitidas={transicoesProntuario}

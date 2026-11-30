@@ -1,6 +1,9 @@
 ﻿import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
@@ -9,6 +12,22 @@ import pool from '../config/database.js';
 import { identificarSessao, validarConfiguracaoSessao } from '../middleware/auth.js';
 import { resolverJanelasAgenda, validarPeriodoAgenda } from './validation.js';
 import { janelaLembrete } from '../services/comunicacoes.js';
+import { validarEmailReal, validarSintaxeEmail, limparCacheDnsEmail } from '../services/validacaoEmail.js';
+import { validarForcaSenha } from '../services/validacaoSenha.js';
+import {
+  definirTransportadorSmtpTeste,
+  limparEmailsMemoria,
+  obterEmailsEnviadosMemoria,
+  validarConfiguracaoEmail,
+} from '../services/emailService.js';
+import { limparContadoresLoginTeste } from '../routes/auth.js';
+import { limparTokensExpirados } from '../services/tokensUsuario.js';
+import {
+  criptografarBackupBuffer,
+  descriptografarBackupBuffer,
+  executarBackup,
+  validarParametrosBackup,
+} from '../scripts/backup.js';
 
 const executar = promisify(execFile);
 
@@ -19,6 +38,12 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
   process.env.NODE_ENV = 'test';
   process.env.TRUST_PROXY_LOOPBACK = 'true';
   process.env.SESSION_SECRET = randomBytes(48).toString('hex');
+  process.env.EMAIL_PROVEDOR = 'memoria';
+  process.env.EMAIL_VALIDACAO_DNS = 'false';
+  process.env.EMAIL_COOLDOWN_SEGUNDOS = '0';
+  process.env.APP_PUBLIC_URL = 'http://localhost:5173';
+  limparEmailsMemoria();
+  limparCacheDnsEmail();
   const { app } = await import('../server.js');
   const servidor = app.listen(0, '127.0.0.1');
   await once(servidor, 'listening');
@@ -39,13 +64,29 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     const setCookie = resposta.headers.get('set-cookie') ?? '';
     return { status: resposta.status, json: await resposta.json() as Record<string, any>, setCookie, cookie: setCookie.split(';')[0] };
   }
-  const senha = randomBytes(24).toString('hex');
+  const senha = `Ik#${randomBytes(12).toString('hex')}A9!`;
   const dadosAdmin = { email: 'gestor@example.test', senha };
   const provisionar = (email: string, password: string) => executar(process.execPath,
     [fileURLToPath(new URL('../scripts/provisionar-admin.js', import.meta.url))],
     { env: { ...process.env, ADMIN_INITIAL_EMAIL: email, ADMIN_INITIAL_PASSWORD: password } });
   const migrar = () => executar(process.execPath, [fileURLToPath(new URL('../scripts/migrate.js', import.meta.url))]);
-  const criar = (nome: string, email: string, perfil = 'RECEPCAO') => ({ nome, email, perfil, senha });
+  const criar = (nome: string, email: string, perfil = 'RECEPCAO') => ({ nome, email, perfil });
+  const ultimoEmailPara = (email: string, tipo?: 'ATIVACAO_CONTA' | 'REDEFINICAO_SENHA' | 'CONFIRMACAO_EMAIL') => {
+    const alvo = email.trim().toLowerCase();
+    const lista = obterEmailsEnviadosMemoria().filter(
+      item => item.para.toLowerCase() === alvo && (!tipo || item.tipo === tipo)
+    );
+    return lista[lista.length - 1];
+  };
+  const ativarConvite = async (email: string, senhaDefinida = senha) => {
+    const convite = ultimoEmailPara(email, 'ATIVACAO_CONTA');
+    if (!convite) throw new Error('Convite não encontrado em memória para ' + email);
+    return chamar('/auth/ativar-conta', 'POST', {
+      token: convite.token,
+      nova_senha: senhaDefinida,
+      confirmar_senha: senhaDefinida,
+    });
+  };
   const semSegredo = (dados: unknown) => !/senha|token/i.test(JSON.stringify(dados));
   try {
     verificar((await chamar('/health')).status === 200, 'Health público no Express completo.');
@@ -56,6 +97,10 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     verificar(semConfig, 'Provisionamento recusa credenciais ausentes.');
 
     // Reproduz a estrutura da versão anterior ao módulo de acesso, no banco exclusivo da suíte.
+    await pool.query('DROP TABLE IF EXISTS prontuario_consulta_historico');
+    await pool.query('DROP TABLE IF EXISTS prontuario_consulta');
+    await pool.query('DROP TABLE IF EXISTS auditoria_seguranca');
+    await pool.query('DROP TABLE IF EXISTS token_acao_usuario');
     await pool.query('DROP TABLE sessao_usuario');
     await pool.query('DROP TABLE usuario');
     const [pacientesAntes] = await pool.query<RowDataPacket[]>('SELECT id_paciente FROM paciente ORDER BY id_paciente');
@@ -98,7 +143,9 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     const lista = await chamar('/usuarios', 'GET', undefined, cookie);
     verificar(lista.json.dados.some((u: { id: number }) => u.id === id) && semSegredo(lista.json) && semSegredo(nova.json),
       'Listagem e cadastro retornam os dados públicos para pesquisa.');
-    const login = () => chamar('/auth/login', 'POST', recepcao);
+    const ativacaoRecepcao = await ativarConvite(recepcao.email);
+    verificar(ativacaoRecepcao.status === 200 && !!ativacaoRecepcao.cookie, 'Convite por e-mail ativa a conta da recepção.');
+    const login = () => chamar('/auth/login', 'POST', { email: recepcao.email, senha });
     const usuario = await login();
     verificar((await chamar('/pacientes', 'GET', undefined, usuario.cookie)).status === 200 &&
       (await chamar('/dashboard/especialidades', 'GET', undefined, usuario.cookie)).status === 200 &&
@@ -123,7 +170,8 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
       'Nome e perfil são editados e a sessão reflete o perfil na próxima chamada.');
     const outro = criar('Segundo profissional fictício', 'profissional-2@example.test', 'PROFISSIONAL');
     const outroCadastro = await chamar('/usuarios', 'POST', outro, cookie);
-    const outraSessao = await chamar('/auth/login', 'POST', outro);
+    await ativarConvite(outro.email);
+    const outraSessao = await chamar('/auth/login', 'POST', { email: outro.email, senha });
     const profissionalId = edicao.json.dados.profissional_id;
     const outroProfissionalId = outroCadastro.json.dados.profissional_id;
     verificar(outroCadastro.status === 201 && outraSessao.status === 200 && outroProfissionalId !== profissionalId,
@@ -205,7 +253,7 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     const outroUsuarioRota = '/usuarios/' + outroCadastro.json.dados.id;
     verificar((await chamar('/profissionais/' + outroProfissionalId, 'DELETE', undefined, cookie)).status === 200,
       'Exclusão do cadastro na grade preserva a conta profissional para reassociação administrativa.');
-    const semVinculo = await chamar('/auth/login', 'POST', outro);
+    const semVinculo = await chamar('/auth/login', 'POST', { email: outro.email, senha });
     verificar(semVinculo.status === 401 && JSON.stringify(semVinculo.json) === JSON.stringify(incorreta.json) &&
       (await chamar('/auth/me', 'GET', undefined, outraSessao.cookie)).status === 401 &&
       (await chamar('/pacientes', 'GET', undefined, outraSessao.cookie)).status === 401,
@@ -213,7 +261,7 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     const reassociado = await chamar(outroUsuarioRota, 'PUT', { ...outro, senha: '' }, cookie);
     verificar(reassociado.status === 200 && reassociado.json.dados.profissional_id > 0 &&
       (await chamar('/auth/me', 'GET', undefined, outraSessao.cookie)).status === 401 &&
-      (await chamar('/auth/login', 'POST', outro)).status === 200,
+      (await chamar('/auth/login', 'POST', { email: outro.email, senha })).status === 200,
       'IK-98: novo vínculo permite novo login e exige descartar a sessão anterior.');
     verificar((await chamar(rota + '/status', 'PATCH', { ativo: false }, cookie)).status === 200, 'Administrador desativa a conta.');
     const inativo = await login();
@@ -229,7 +277,8 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     const descartavel = criar('Conta para exclusão', 'exclusao@example.test');
     const criada = await chamar('/usuarios', 'POST', descartavel, cookie);
     const rotaExcluir = '/usuarios/' + criada.json.dados.id;
-    const sessaoDescartavel = await chamar('/auth/login', 'POST', descartavel);
+    await ativarConvite(descartavel.email);
+    const sessaoDescartavel = await chamar('/auth/login', 'POST', { email: descartavel.email, senha });
     verificar(sessaoDescartavel.status === 200 &&
       (await chamar(rotaExcluir, 'DELETE', undefined, sessaoDescartavel.cookie)).status === 403 &&
       (await chamar('/usuarios/' + adminId, 'DELETE', undefined, cookie)).status === 409,
@@ -241,7 +290,8 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
 
     const novoAdmin = criar('Administrador Fictício', 'outro@example.test', 'ADMIN');
     const segundo = await chamar('/usuarios', 'POST', novoAdmin, cookie);
-    const sessaoSegundo = await chamar('/auth/login', 'POST', novoAdmin);
+    await ativarConvite(novoAdmin.email);
+    const sessaoSegundo = await chamar('/auth/login', 'POST', { email: novoAdmin.email, senha });
     const mutuas = await Promise.all([
       chamar('/usuarios/' + segundo.json.dados.id + '/status', 'PATCH', { ativo: false }, cookie),
       chamar('/usuarios/' + adminId, 'PUT', criar('Gestor', dadosAdmin.email), sessaoSegundo.cookie)
@@ -260,10 +310,12 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     // ── CT-01: Prontuário RBAC, validação de chegada, lock otimista e preservação de histórico ──
     const recepcaoPront = criar('Recepção Prontuário', 'recepcao-pront@example.test', 'RECEPCAO');
     await chamar('/usuarios', 'POST', recepcaoPront, cookie);
-    const sessaoRecepcao = await chamar('/auth/login', 'POST', recepcaoPront);
+    await ativarConvite(recepcaoPront.email);
+    const sessaoRecepcao = await chamar('/auth/login', 'POST', { email: recepcaoPront.email, senha });
     const profPront = criar('Profissional Prontuário', 'prof-pront@example.test', 'PROFISSIONAL');
     const profProntCad = await chamar('/usuarios', 'POST', profPront, cookie);
-    const sessaoProfPront = await chamar('/auth/login', 'POST', profPront);
+    await ativarConvite(profPront.email);
+    const sessaoProfPront = await chamar('/auth/login', 'POST', { email: profPront.email, senha });
     const profProntId = profProntCad.json.dados.profissional_id;
 
     const pacPront = await chamar('/pacientes', 'POST', {
@@ -283,8 +335,8 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
 
     // 2. PROFISSIONAL sem vínculo ou com reserva excepcional não validada recebe 404
     const [agExcRes] = await pool.query<any>(
-      `INSERT INTO agendamento (paciente_uuid, id_profissional, id_procedimento, data, horario_inicio, horario_fim, status, checkin_recepcao)
-       VALUES (?, ?, 1, '2040-04-10', '10:00:00', '11:00:00', 'Agendado', 0)`,
+      `INSERT INTO agendamento (paciente_uuid, id_profissional, id_procedimento, data, horario_inicio, horario_fim, status, checkin_recepcao, reserva_excepcional)
+       VALUES (?, ?, 1, '2040-04-10', '10:00:00', '11:00:00', 'Agendado', 0, 1)`,
       [pacProntUuid, profProntId]
     );
     const agExcId = Number(agExcRes.insertId);
@@ -331,40 +383,265 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
       'CT-01: Prontuário incrementa versão, detecta conflito 409, preserva cadastro e não sobrescreve histórico global.'
     );
 
-    // ── CT-02: Primeiro acesso obrigatório, credencial temporária aleatória e rotação de sessão ──
-    const novoPrimeiroAcesso = await chamar('/usuarios', 'POST', {
-      nome: 'Usuário Primeiro Acesso',
-      email: 'primeiro-acesso@example.test',
+    // ── CT-02: Validação real de e-mail (sintaxe + descartáveis + DNS MX) e confirmação por e-mail ──
+    const sintaxesInvalidas = [
+      'sem-arroba',
+      'a@b',
+      'a..b@gmail.com',
+      '.inicio@gmail.com',
+      'fim.@gmail.com',
+      'com espaco@gmail.com',
+      'user@-dominio.com',
+      'user@dominio.c',
+      'user@127.0.0.1',
+      `${'a'.repeat(145)}@gmail.com`,
+    ];
+    verificar(
+      sintaxesInvalidas.every(e => !validarSintaxeEmail(e, { permitirDominiosTeste: false }).valido) &&
+      !validarSintaxeEmail('teste@mailinator.com', { permitirDominiosTeste: false, bloquearDescartaveis: true }).valido &&
+      !validarSintaxeEmail('teste@example.test', { permitirDominiosTeste: false }).valido &&
+      validarSintaxeEmail('maria.silva@clinicaikigai.com.br', { permitirDominiosTeste: false }).valido,
+      'CT-02: Camada 1 rejeita e-mails malformados, domínios descartáveis e reservados fora de teste.'
+    );
+
+    const mxValido = await validarEmailReal('contato@clinicaikigai.com.br', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      resolverMx: async () => [{ exchange: 'mx.clinicaikigai.com.br', priority: 10 }],
+    });
+    const mxInexistente = await validarEmailReal('contato@dominio-inexistente-xyz.com', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      resolverMx: async () => {
+        const err = new Error('NXDOMAIN') as NodeJS.ErrnoException;
+        err.code = 'ENOTFOUND';
+        throw err;
+      },
+    });
+    const mxNull = await validarEmailReal('contato@sem-email.org', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      resolverMx: async () => [{ exchange: '', priority: 0 }],
+    });
+    const mxSemRegistro = await validarEmailReal('contato@sem-mx.org', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      resolverMx: async () => [],
+    });
+    const mxTimeoutFailOpen = await validarEmailReal('contato@dns-lento.org', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      resolverMx: async () => {
+        const err = new Error('timeout') as NodeJS.ErrnoException;
+        err.code = 'ETIMEOUT';
+        throw err;
+      },
+    });
+    const mxTimeoutFailClosed = await validarEmailReal('contato@dns-lento.org', {
+      permitirDominiosTeste: false,
+      verificarDns: true,
+      falharEmTimeoutDns: true,
+      resolverMx: async () => {
+        const err = new Error('timeout') as NodeJS.ErrnoException;
+        err.code = 'ETIMEOUT';
+        throw err;
+      },
+    });
+    verificar(
+      mxValido.valido &&
+      !mxInexistente.valido && mxInexistente.codigo === 'DOMINIO_INEXISTENTE' &&
+      !mxNull.valido && mxNull.codigo === 'DOMINIO_SEM_EMAIL' &&
+      !mxSemRegistro.valido && mxSemRegistro.codigo === 'DOMINIO_SEM_MX' &&
+      mxTimeoutFailOpen.valido && mxTimeoutFailOpen.avisoDns === true &&
+      !mxTimeoutFailClosed.valido && mxTimeoutFailClosed.codigo === 'DNS_TIMEOUT',
+      'CT-02: Camada 2 DNS MX valida domínios reais, rejeita NXDOMAIN/Null MX/sem MX e trata timeout corretamente.'
+    );
+
+    const recusaSenhaAdmin = await chamar('/usuarios', 'POST', {
+      nome: 'Tentativa Senha Admin',
+      email: 'recusa-senha@example.test',
+      perfil: 'RECEPCAO',
+      senha: 'SenhaDefinidaPeloAdmin123!',
+    }, cookie);
+    const recusaTempAdmin = await chamar('/usuarios', 'POST', {
+      nome: 'Tentativa Temp Admin',
+      email: 'recusa-temp@example.test',
+      perfil: 'RECEPCAO',
+      usar_senha_padrao: true,
+    }, cookie);
+    verificar(
+      recusaSenhaAdmin.status === 400 && recusaTempAdmin.status === 400,
+      'CT-02: API impede que o administrador defina senha ou solicite credencial temporária.'
+    );
+
+    const novoConvite = await chamar('/usuarios', 'POST', {
+      nome: 'Usuário Convite Email',
+      email: 'convite-email@example.test',
       perfil: 'RECEPCAO',
     }, cookie);
-    const credTemp = String(novoPrimeiroAcesso.json.dados?.credencial_temporaria || '');
+    const conviteId = novoConvite.json.dados?.id;
+    const emailConvite = ultimoEmailPara('convite-email@example.test', 'ATIVACAO_CONTA');
+    const loginAntesAtivar = await chamar('/auth/login', 'POST', {
+      email: 'convite-email@example.test',
+      senha: 'QualquerSenha123!',
+    });
     verificar(
-      novoPrimeiroAcesso.status === 201 &&
-      credTemp.length >= 10 &&
-      credTemp !== 'Ikigai@123' &&
-      novoPrimeiroAcesso.json.dados?.primeiro_acesso === true,
-      'CT-02: Criação sem senha gera credencial temporária aleatória e marca primeiro acesso.'
+      novoConvite.status === 201 &&
+      semSegredo(novoConvite.json) &&
+      novoConvite.json.dados?.email_verificado === false &&
+      novoConvite.json.dados?.status_convite === 'PENDENTE' &&
+      !!emailConvite &&
+      emailConvite.link.includes('/ativar-conta#token=') &&
+      emailConvite.html.includes('#262B6B') &&
+      emailConvite.html.includes('#BFA15F') &&
+      emailConvite.html.includes('#181924') &&
+      loginAntesAtivar.status === 401 &&
+      JSON.stringify(loginAntesAtivar.json) === JSON.stringify(incorreta.json),
+      'CT-02: Cadastro envia convite no padrão visual da clínica sem expor credencial e mantém login bloqueado com 401 uniforme.'
     );
-    const loginTemp1 = await chamar('/auth/login', 'POST', { email: 'primeiro-acesso@example.test', senha: credTemp });
-    const loginTemp2 = await chamar('/auth/login', 'POST', { email: 'primeiro-acesso@example.test', senha: credTemp });
+
+    const validacaoTokenOk = await chamar('/auth/token/validar', 'POST', { token: emailConvite.token });
+    const validacaoTokenFalso = await chamar('/auth/token/validar', 'POST', { token: 'token-invalido-123' });
     verificar(
-      loginTemp1.status === 200 &&
-      (await chamar('/pacientes', 'GET', undefined, loginTemp1.cookie)).status === 403 &&
-      (await chamar('/auth/trocar-senha', 'POST', { nova_senha: 'curta', confirmar_senha: 'curta' }, loginTemp1.cookie)).status === 400 &&
-      (await chamar('/auth/trocar-senha', 'POST', { nova_senha: 'NovaSenha123!', confirmar_senha: 'Diferente123!' }, loginTemp1.cookie)).status === 400,
-      'CT-02: Primeiro acesso bloqueia APIs (403) até trocar senha e valida tamanho mínimo e confirmação.'
+      validacaoTokenOk.status === 200 &&
+      validacaoTokenOk.json.dados?.tipo === 'ATIVACAO_CONTA' &&
+      String(validacaoTokenOk.json.dados?.email_mascarado || '').includes('***') &&
+      String(validacaoTokenOk.json.dados?.email_mascarado || '').endsWith('@example.test') &&
+      validacaoTokenFalso.status === 400,
+      'CT-02: Validação de token retorna dados mascarados e rejeita tokens inválidos.'
     );
+
+    // Expiração e reenvio de convite + cooldown + RBAC fail-closed
+    await pool.query('UPDATE token_acao_usuario SET expira_em = TIMESTAMPADD(MINUTE, -5, UTC_TIMESTAMP()) WHERE id_usuario = ?', [conviteId]);
+    const validacaoExpirado = await chamar('/auth/token/validar', 'POST', { token: emailConvite.token });
+    const listaExpirado = await chamar('/usuarios', 'GET', undefined, cookie);
+    const itemExpirado = (listaExpirado.json.dados || []).find((u: { id: number }) => u.id === conviteId);
+    const reenvioSemPermissao = await chamar(`/usuarios/${conviteId}/reenviar-convite`, 'POST', {}, sessaoRecepcao.cookie);
+    const resetSemPermissao = await chamar(`/usuarios/${conviteId}/enviar-redefinicao`, 'POST', {}, sessaoProfPront.cookie);
+    process.env.EMAIL_COOLDOWN_SEGUNDOS = '60';
+    const reenvioOk = await chamar(`/usuarios/${conviteId}/reenviar-convite`, 'POST', {}, cookie);
+    const reenvioCooldown = await chamar(`/usuarios/${conviteId}/reenviar-convite`, 'POST', {}, cookie);
+    process.env.EMAIL_COOLDOWN_SEGUNDOS = '0';
+    const emailConvite2 = ultimoEmailPara('convite-email@example.test', 'ATIVACAO_CONTA');
+    verificar(
+      validacaoExpirado.status === 410 &&
+      itemExpirado?.status_convite === 'EXPIRADO' &&
+      reenvioSemPermissao.status === 403 &&
+      resetSemPermissao.status === 403 &&
+      reenvioOk.status === 200 &&
+      reenvioCooldown.status === 429 &&
+      !!emailConvite2 &&
+      emailConvite2.token !== emailConvite.token,
+      'CT-02: Token expirado é detectado, reenvio exige ADMIN, gera novo token e respeita cooldown (429).'
+    );
+
+    const senhasFracas = [
+      'curta',
+      'semmaiuscula@1',
+      'SEMMINUSCULA@1',
+      'SemNumero@abc',
+      'SemEspecial123',
+      'Com Espaco@123',
+    ];
+    verificar(
+      senhasFracas.every(s => !validarForcaSenha(s).valido && validarForcaSenha(s).pendencias.length > 0) &&
+      validarForcaSenha('Ikigai@2026').valido,
+      'CT-02: Política de senha exige maiúscula, minúscula, número, caractere especial, 8+ caracteres e sem espaços.'
+    );
+
     const senhaNova = 'NovaSenhaSegura2026!';
-    const trocaOk = await chamar('/auth/primeiro-acesso/senha', 'POST', { nova_senha: senhaNova, confirmar_senha: senhaNova }, loginTemp1.cookie);
+    const ativarCurta = await chamar('/auth/ativar-conta', 'POST', {
+      token: emailConvite2.token, nova_senha: 'curta', confirmar_senha: 'curta',
+    });
+    const ativarSemEspecial = await chamar('/auth/ativar-conta', 'POST', {
+      token: emailConvite2.token, nova_senha: 'SemEspecial2026', confirmar_senha: 'SemEspecial2026',
+    });
+    const ativarSemMaiuscula = await chamar('/auth/ativar-conta', 'POST', {
+      token: emailConvite2.token, nova_senha: 'semmaiuscula@2026', confirmar_senha: 'semmaiuscula@2026',
+    });
+    const ativarOk = await chamar('/auth/ativar-conta', 'POST', {
+      token: emailConvite2.token, nova_senha: senhaNova, confirmar_senha: senhaNova,
+    });
+    const reusoToken = await chamar('/auth/ativar-conta', 'POST', {
+      token: emailConvite2.token, nova_senha: 'OutraSenha2026!', confirmar_senha: 'OutraSenha2026!',
+    });
     verificar(
-      trocaOk.status === 200 &&
-      !!trocaOk.cookie &&
-      trocaOk.cookie !== loginTemp1.cookie &&
-      (await chamar('/auth/me', 'GET', undefined, loginTemp2.cookie)).status === 401 &&
-      (await chamar('/pacientes', 'GET', undefined, trocaOk.cookie)).status === 200 &&
-      (await chamar('/auth/primeiro-acesso/senha', 'POST', { nova_senha: 'OutraSenha2026!', confirmar_senha: 'OutraSenha2026!' }, trocaOk.cookie)).status === 403 &&
-      (await chamar('/auth/trocar-senha', 'POST', { nova_senha: 'OutraSenha2026!', confirmar_senha: 'OutraSenha2026!' }, trocaOk.cookie)).status === 400,
-      'CT-02: Rota dedicada de primeiro acesso rotaciona cookie, revoga outras sessões, bloqueia reutilização (403) e exige senha_atual em trocas futuras.'
+      ativarCurta.status === 400 &&
+      ativarSemEspecial.status === 400 && ativarSemEspecial.json.codigo === 'SENHA_FRACA' &&
+      Array.isArray(ativarSemEspecial.json.pendencias) && ativarSemEspecial.json.pendencias.length > 0 &&
+      ativarSemMaiuscula.status === 400 && ativarSemMaiuscula.json.codigo === 'SENHA_FRACA' &&
+      ativarOk.status === 200 &&
+      !!ativarOk.cookie &&
+      (await chamar('/pacientes', 'GET', undefined, ativarOk.cookie)).status === 200 &&
+      reusoToken.status === 410,
+      'CT-02: Ativação bloqueia senhas fracas retornando pendências, autentica sessão HttpOnly e garante uso único do link (410 em reuso).'
+    );
+
+    // Alteração de e-mail em conta ativa revoga sessão e exige confirmação do novo endereço
+    const editEmail = await chamar(`/usuarios/${conviteId}`, 'PUT', {
+      nome: 'Usuário Convite Email',
+      email: 'convite-novo@example.test',
+      perfil: 'RECEPCAO',
+    }, cookie);
+    const emailConfirmNovo = ultimoEmailPara('convite-novo@example.test', 'CONFIRMACAO_EMAIL');
+    const sessaoAposTrocaEmail = await chamar('/auth/me', 'GET', undefined, ativarOk.cookie);
+    const loginAntesConfirmarNovo = await chamar('/auth/login', 'POST', {
+      email: 'convite-novo@example.test',
+      senha: senhaNova,
+    });
+    const confirmarNovoOk = await chamar('/auth/confirmar-email', 'POST', { token: emailConfirmNovo?.token });
+    const loginDepoisConfirmarNovo = await chamar('/auth/login', 'POST', {
+      email: 'convite-novo@example.test',
+      senha: senhaNova,
+    });
+    verificar(
+      editEmail.status === 200 &&
+      !!emailConfirmNovo &&
+      sessaoAposTrocaEmail.status === 401 &&
+      loginAntesConfirmarNovo.status === 401 &&
+      confirmarNovoOk.status === 200 &&
+      loginDepoisConfirmarNovo.status === 200,
+      'CT-02: Alteração de e-mail revoga sessão, bloqueia acesso até confirmação e reativa após clicar no novo link.'
+    );
+
+    // Redefinição de senha disparada pelo ADMIN revoga sessões e exige nova senha diferente
+    const dispararReset = await chamar(`/usuarios/${conviteId}/enviar-redefinicao`, 'POST', {}, cookie);
+    const emailResetAdmin = ultimoEmailPara('convite-novo@example.test', 'REDEFINICAO_SENHA');
+    const sessaoAposResetAdmin = await chamar('/auth/me', 'GET', undefined, loginDepoisConfirmarNovo.cookie);
+    const resetMesmaSenha = await chamar('/auth/redefinir-senha', 'POST', {
+      token: emailResetAdmin?.token, nova_senha: senhaNova, confirmar_senha: senhaNova,
+    });
+    const senhaRedefinida = 'SenhaRedefinida2026!';
+    const resetNovaOk = await chamar('/auth/redefinir-senha', 'POST', {
+      token: emailResetAdmin?.token, nova_senha: senhaRedefinida, confirmar_senha: senhaRedefinida,
+    });
+    const loginSenhaRedefinida = await chamar('/auth/login', 'POST', {
+      email: 'convite-novo@example.test',
+      senha: senhaRedefinida,
+    });
+    verificar(
+      dispararReset.status === 200 &&
+      !!emailResetAdmin &&
+      sessaoAposResetAdmin.status === 401 &&
+      resetMesmaSenha.status === 400 &&
+      resetNovaOk.status === 200 &&
+      loginSenhaRedefinida.status === 200,
+      'CT-02: Redefinição administrativa revoga sessões, recusa repetir senha atual e ativa a nova senha.'
+    );
+
+    // Autoatendimento "Esqueci minha senha" com resposta uniforme (anti-enumeração)
+    const qtdAntesEsqueci = obterEmailsEnviadosMemoria().length;
+    const esqueciInexistente = await chamar('/auth/esqueci-senha', 'POST', { email: 'nao-existe@example.test' });
+    const qtdDepoisInexistente = obterEmailsEnviadosMemoria().length;
+    const esqueciExistente = await chamar('/auth/esqueci-senha', 'POST', { email: 'convite-novo@example.test' });
+    const qtdDepoisExistente = obterEmailsEnviadosMemoria().length;
+    verificar(
+      esqueciInexistente.status === 200 &&
+      esqueciExistente.status === 200 &&
+      JSON.stringify(esqueciInexistente.json) === JSON.stringify(esqueciExistente.json) &&
+      qtdDepoisInexistente === qtdAntesEsqueci &&
+      qtdDepoisExistente === qtdAntesEsqueci + 1,
+      'CT-02: Esqueci minha senha mantém resposta idêntica (anti-enumeração) e envia e-mail apenas para conta ativa.'
     );
 
     // ── CT-03: Personalização individual de procedimentos pelo PROFISSIONAL sem mutar catálogo global ──
@@ -437,21 +714,338 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
       'CT-05: Horario_Especial preserva turno, datas inválidas/longas e timezones inválidos são tratados, HTML é sanitizado e PUT/DELETE de paciente funcionam.'
     );
 
+    // ── CT-AUS-01 a CT-AUS-11: Concorrência, Lockout, Troca de Senha, SMTP/Falhas, Limites, Dashboard e Backup ──
+
+    // CT-AUS-06 + AUD-07 + AUD-15 + AUD-37: Concorrência real em prontuário, preservação de '<'/'>' clínicos,
+    // trilha append-only prontuario_consulta_historico, auditoria_seguranca e ON DELETE RESTRICT
+    const prontAntesConc = await chamar(`/pacientes/${pacProntUuid}/prontuario`, 'GET', undefined, sessaoProfPront.cookie);
+    const versaoAtualPront = Number(prontAntesConc.json.dados?.paciente?.versao ?? 0);
+    const [conc1, conc2] = await Promise.all([
+      chamar(`/pacientes/${pacProntUuid}/prontuario`, 'PUT', {
+        versao: versaoAtualPront,
+        agendamento_id: agExcId,
+        anamnese: 'PA < 120/80 e T > 36.5 <b>sem tag</b>',
+      }, sessaoProfPront.cookie),
+      chamar(`/pacientes/${pacProntUuid}/prontuario`, 'PUT', {
+        versao: versaoAtualPront,
+        agendamento_id: agExcId,
+        anamnese: 'Concorrente simultaneo',
+      }, sessaoProfPront.cookie),
+    ]);
+    const statusConcPront = [conc1.status, conc2.status].sort((a, b) => a - b);
+    // Teste determinístico de preservação de sinais clínicos (<, >) e remoção de tags HTML (<b>)
+    const prontAntesClinico = await chamar(`/pacientes/${pacProntUuid}/prontuario`, 'GET', undefined, sessaoProfPront.cookie);
+    const vClin = Number(prontAntesClinico.json.dados?.paciente?.versao ?? 0);
+    const salvoClinico = await chamar(`/pacientes/${pacProntUuid}/prontuario`, 'PUT', {
+      versao: vClin,
+      agendamento_id: agExcId,
+      anamnese: 'PA < 120/80 e T > 36.5 <b>sem tag</b>',
+    }, sessaoProfPront.cookie);
+    const prontAposClinico = await chamar(`/pacientes/${pacProntUuid}/prontuario`, 'GET', undefined, cookie);
+    const anamneseSalva = String((prontAposClinico.json.dados?.linha_do_tempo || []).find((c: { id: number }) => Number(c.id) === agExcId)?.anamnese || '');
+    const [histPront] = await pool.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS n FROM prontuario_consulta_historico WHERE id_agendamento = ?',
+      [agExcId]
+    );
+    const [audPront] = await pool.query<RowDataPacket[]>(
+      "SELECT COUNT(*) AS n FROM auditoria_seguranca WHERE evento IN ('PRONTUARIO_LEITURA', 'PRONTUARIO_EDICAO') AND alvo_id = ?",
+      [pacProntUuid]
+    );
+    let deleteBloqueadoRestrict = false;
+    try {
+      await pool.query('DELETE FROM agendamento WHERE id_agendamento = ?', [agExcId]);
+    } catch (e: any) {
+      deleteBloqueadoRestrict = e?.code === 'ER_ROW_IS_REFERENCED_2';
+    }
+    verificar(
+      statusConcPront[0] === 200 && statusConcPront[1] === 409 &&
+      salvoClinico.status === 200 &&
+      anamneseSalva.includes('PA < 120/80') &&
+      anamneseSalva.includes('T > 36.5') &&
+      !anamneseSalva.includes('<b>') &&
+      Number(histPront[0].n) >= 2 &&
+      Number(audPront[0].n) >= 2 &&
+      deleteBloqueadoRestrict,
+      'CT-AUS-06 / AUD-07 / AUD-15 / AUD-37: Concorrência no prontuário retorna [200, 409], preserva sinais clínicos determinístico, grava histórico append-only + auditoria e protege agendamento com ON DELETE RESTRICT.'
+    );
+
+    // CT-AUS-01: Consumo concorrente do mesmo token de ativação retorna exatamente [200, 410]
+    const userConcEmail = 'concorrente-token@example.test';
+    await chamar('/usuarios', 'POST', criar('Usuário Token Concorrente', userConcEmail, 'RECEPCAO'), cookie);
+    const conviteConc = ultimoEmailPara(userConcEmail, 'ATIVACAO_CONTA');
+    verificar(Boolean(conviteConc?.link.includes('#token=')), 'AUD-18: Link de convite transporta token no fragmento (#token=) e não na query string.');
+    const [ativA, ativB] = await Promise.all([
+      chamar('/auth/ativar-conta', 'POST', { token: conviteConc?.token, nova_senha: senha, confirmar_senha: senha }),
+      chamar('/auth/ativar-conta', 'POST', { token: conviteConc?.token, nova_senha: senha, confirmar_senha: senha }),
+    ]);
+    const statusAtivConc = [ativA.status, ativB.status].sort((a, b) => a - b);
+    verificar(
+      statusAtivConc[0] === 200 && statusAtivConc[1] === 410,
+      'CT-AUS-01: Consumo concorrente do mesmo token de ativação resulta em exatamente [200, 410].'
+    );
+
+    // CT-AUS-03: /auth/trocar-senha, /auth/primeiro-acesso/senha e bloqueio TROCA_SENHA_OBRIGATORIA (403)
+    const loginConc = await chamar('/auth/login', 'POST', { email: userConcEmail, senha });
+    const senhaTrocada = 'SenhaTrocada@2026!';
+    const trocaAtualErrada = await chamar('/auth/trocar-senha', 'POST', {
+      senha_atual: 'Errada@2026!', nova_senha: senhaTrocada, confirmar_senha: senhaTrocada,
+    }, loginConc.cookie);
+    const trocaOk = await chamar('/auth/trocar-senha', 'POST', {
+      senha_atual: senha, nova_senha: senhaTrocada, confirmar_senha: senhaTrocada,
+    }, loginConc.cookie);
+    await pool.query('UPDATE usuario SET precisa_trocar_senha = 1 WHERE email = ?', [userConcEmail]);
+    const bloqueioPrimeiroAcesso = await chamar('/pacientes', 'GET', undefined, trocaOk.cookie);
+    const senhaPrimeiroAcesso = 'PrimeiroAcesso@2026!';
+    const concluirPrimeiroAcesso = await chamar('/auth/primeiro-acesso/senha', 'POST', {
+      nova_senha: senhaPrimeiroAcesso, confirmar_senha: senhaPrimeiroAcesso,
+    }, trocaOk.cookie);
+    const liberadoAposTroca = await chamar('/pacientes', 'GET', undefined, concluirPrimeiroAcesso.cookie);
+    verificar(
+      trocaAtualErrada.status === 400 &&
+      trocaOk.status === 200 &&
+      bloqueioPrimeiroAcesso.status === 403 &&
+      bloqueioPrimeiroAcesso.json.codigo === 'TROCA_SENHA_OBRIGATORIA' &&
+      concluirPrimeiroAcesso.status === 200 &&
+      liberadoAposTroca.status === 200,
+      'CT-AUS-03: Troca de senha, primeiro acesso e bloqueio 403 TROCA_SENHA_OBRIGATORIA funcionam corretamente.'
+    );
+
+    // CT-AUS-04: Bloqueio (409) ao alterar e-mail do único ADMIN ativo
+    const alterarEmailUnicoAdmin = await chamar(`/usuarios/${adminId}`, 'PUT', {
+      nome: 'Gestor', email: 'novo-gestor-bloqueado@example.test', perfil: 'ADMIN',
+    }, cookie);
+    verificar(
+      alterarEmailUnicoAdmin.status === 409,
+      'CT-AUS-04: Bloqueia alteração de e-mail do único administrador ativo (409).'
+    );
+
+    // CT-AUS-02 + AUD-22: Lockout de conta após 10 falhas alternando email e login (429)
+    limparContadoresLoginTeste();
+    const [[contaLockRow]] = await pool.query<RowDataPacket[]>('SELECT login FROM usuario WHERE email = ?', [userConcEmail]);
+    const loginConcStr = String(contaLockRow.login);
+    let ultStatusLock = 0;
+    for (let i = 0; i < 10; i++) {
+      const resp = await chamar('/auth/login', 'POST', i % 2 === 0
+        ? { email: userConcEmail, senha: 'SenhaErrada@2026!' }
+        : { login: loginConcStr, senha: 'SenhaErrada@2026!' });
+      ultStatusLock = resp.status;
+    }
+    const decimaPrimeira = await chamar('/auth/login', 'POST', { email: userConcEmail, senha: senhaPrimeiroAcesso });
+    limparContadoresLoginTeste();
+    const loginAposLimpar = await chamar('/auth/login', 'POST', { email: userConcEmail, senha: senhaPrimeiroAcesso });
+    verificar(
+      ultStatusLock === 401 &&
+      decimaPrimeira.status === 429 &&
+      loginAposLimpar.status === 200,
+      'CT-AUS-02 / AUD-22: 10 falhas alternando e-mail e login acionam lockout unificado (429).'
+    );
+
+    // CT-AUS-05: Falhas reais de SMTP (550 permanente e timeout) -> convite_enviado: false e reenvio 422/502
+    const envEmailAntes = process.env.EMAIL_PROVEDOR;
+    process.env.EMAIL_PROVEDOR = 'smtp';
+    definirTransportadorSmtpTeste({
+      sendMail: async () => {
+        const e: any = new Error('550 User unknown');
+        e.responseCode = 550;
+        throw e;
+      },
+    });
+    const cadFalhaSmtp = await chamar('/usuarios', 'POST', criar('Falha SMTP 550', 'falha-smtp@example.test', 'RECEPCAO'), cookie);
+    const reenvio550 = await chamar(`/usuarios/${cadFalhaSmtp.json.dados?.id}/reenviar-convite`, 'POST', {}, cookie);
+    definirTransportadorSmtpTeste({
+      sendMail: async () => {
+        const e: any = new Error('ETIMEDOUT');
+        e.code = 'ETIMEDOUT';
+        throw e;
+      },
+    });
+    const reenvioTimeout = await chamar(`/usuarios/${cadFalhaSmtp.json.dados?.id}/reenviar-convite`, 'POST', {}, cookie);
+    definirTransportadorSmtpTeste(null);
+    process.env.EMAIL_PROVEDOR = envEmailAntes;
+    verificar(
+      cadFalhaSmtp.status === 201 &&
+      cadFalhaSmtp.json.dados?.convite_enviado === false &&
+      reenvio550.status === 422 &&
+      reenvioTimeout.status === 502,
+      'CT-AUS-05: Falhas SMTP 550 e timeout retornam convite_enviado=false no cadastro e 422/502 no reenvio.'
+    );
+
+    // CT-AUS-07: Limites de payload (10kb vs 100kb), JSON inválido (400) e limite de conexões SSE
+    const respJsonInvalido = await fetch(origem + '/api/usuarios', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: '{"quebrado":',
+    });
+    const respPayloadGrande = await fetch(origem + '/api/categorias', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ nome: 'A'.repeat(15_000) }),
+    });
+    const respProntuario20kb = await fetch(origem + `/api/pacientes/${pacProntUuid}/prontuario`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ versao: 9999, anamnese: 'B'.repeat(20_000) }),
+    });
+    const respProntuario120kb = await fetch(origem + `/api/pacientes/${pacProntUuid}/prontuario`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ versao: 9999, anamnese: 'B'.repeat(120_000) }),
+    });
+    verificar(
+      respJsonInvalido.status === 400 &&
+      respPayloadGrande.status === 413 &&
+      respProntuario20kb.status === 409 &&
+      respProntuario120kb.status === 413,
+      'CT-AUS-07: API rejeita JSON malformado (400), aplica 10kb nas rotas padrão (413) e 100kb no prontuário (20kb passa do parser, 120kb retorna 413).'
+    );
+
+    // CT-AUS-08 + AUD-06 + AUD-12 + CT-AUS-09: CRUD /servicos, /whatsapp/resumo, /dashboard/dados-painel e limparTokensExpirados
+    const servCriado = await chamar('/servicos', 'POST', {
+      categoria_id: 1, nome: 'Procedimento Auditoria HTTP', duracao_minutos: 45, preco: 280.5,
+    }, cookie);
+    const servEditado = await chamar(`/servicos/${servCriado.json.dados?.id}`, 'PUT', {
+      categoria_id: 1, nome: 'Procedimento Auditoria Editado', duracao_minutos: 60, preco: 310,
+    }, cookie);
+    const servInativado = await chamar(`/servicos/${servCriado.json.dados?.id}/status`, 'PATCH', { ativo: 0 }, cookie);
+    const resumoWpp = await chamar('/comunicacoes/whatsapp/resumo', 'GET', undefined, sessaoRecepcao.cookie);
+    const painelKpis = await chamar('/dashboard/dados-painel?dias=30', 'GET', undefined, sessaoRecepcao.cookie);
+    // CT-AUS-09: limparTokensExpirados remove efetivamente tokens expirados >30 dias preservando ativos
+    const hashTokenAntigo = randomBytes(32);
+    await pool.query(
+      `INSERT INTO token_acao_usuario (token_hash, id_usuario, tipo, email_destino, expira_em)
+       VALUES (?, ?, 'REDEFINICAO_SENHA', 'old@example.test', TIMESTAMPADD(DAY, -40, UTC_TIMESTAMP()))`,
+      [hashTokenAntigo, adminId]
+    );
+    await limparTokensExpirados();
+    const [restanteAntigo] = await pool.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS n FROM token_acao_usuario WHERE token_hash = ?',
+      [hashTokenAntigo]
+    );
+    verificar(
+      servCriado.status === 201 &&
+      servEditado.status === 200 &&
+      servInativado.status === 200 &&
+      resumoWpp.status === 200 && typeof resumoWpp.json.dados?.transbordos_pendentes === 'number' &&
+      painelKpis.status === 200 && Array.isArray(painelKpis.json.SP) && Array.isArray(painelKpis.json.D) && typeof painelKpis.json.referencia === 'string' &&
+      Number(restanteAntigo[0].n) === 0,
+      'CT-AUS-08 / CT-AUS-09 / AUD-06 / AUD-12: CRUD de /servicos, /whatsapp/resumo, /dashboard/dados-painel e exclusão efetiva de tokens expirados >30d.'
+    );
+
+    // CT-AUS-11 / AUD-04: Validação de parâmetros de backup, criptografia AES-256-GCM IKG2 (scrypt + AAD) e limpeza de .partial
+    let backupRecusouDbInvalido = false;
+    let backupRecusouProdSemChave = false;
+    try { validarParametrosBackup({ dbName: 'bad;drop', dbUser: 'u' }); } catch { backupRecusouDbInvalido = true; }
+    try { validarParametrosBackup({ dbName: 'ikigai', dbUser: 'u', nodeEnv: 'production', encryptionKey: '' }); } catch { backupRecusouProdSemChave = true; }
+    const backupOkCfg = validarParametrosBackup({
+      dbName: 'clinica_ikigai_db', dbUser: 'backup_user', nodeEnv: 'production', encryptionKey: 'K'.repeat(32),
+    });
+    const chaveTesteBackup = 'ChaveForteDeBackupAuditoriaIkigai#2026!';
+    const payloadSqlTeste = Buffer.from('-- Clinica Ikigai SQL Dump\nSELECT 1;\n', 'utf8');
+    const cifrado = criptografarBackupBuffer(payloadSqlTeste, chaveTesteBackup);
+    const decifrado = descriptografarBackupBuffer(cifrado, chaveTesteBackup);
+    const cifradoAdulterado = Buffer.from(cifrado);
+    cifradoAdulterado[cifradoAdulterado.length - 1] ^= 0xff;
+    let rejeitouAdulteracao = false;
+    try { descriptografarBackupBuffer(cifradoAdulterado, chaveTesteBackup); } catch { rejeitouAdulteracao = true; }
+    const dirTmpBackup = await mkdtemp(path.join(os.tmpdir(), 'ikigai-bkp-test-'));
+    let backupFalhouLimpo = false;
+    try {
+      try {
+        await executarBackup({
+          dbName: 'clinica_ikigai_db',
+          dbUser: 'backup_user',
+          backupDir: dirTmpBackup,
+          encryptionKey: chaveTesteBackup,
+          mysqldumpPath: path.join(dirTmpBackup, 'mysqldump-inexistente-bin'),
+          nodeEnv: 'test',
+        });
+      } catch {
+        const sobras = await readdir(dirTmpBackup);
+        backupFalhouLimpo = sobras.length === 0;
+      }
+    } finally {
+      await rm(dirTmpBackup, { recursive: true, force: true });
+    }
+    verificar(
+      backupRecusouDbInvalido &&
+      backupRecusouProdSemChave &&
+      backupOkCfg.encryptionKey.length === 32 &&
+      cifrado.subarray(0, 4).toString('ascii') === 'IKG2' &&
+      decifrado.equals(payloadSqlTeste) &&
+      rejeitouAdulteracao &&
+      backupFalhouLimpo,
+      'CT-AUS-11 / AUD-04: Backup valida parâmetros, cifra/decifra AES-256-GCM IKG2 (scrypt+AAD), detecta adulteração e remove .partial em falha.'
+    );
+
+    // CT-AUS-12: Limite real de 8 conexões SSE simultâneas por usuário -> 9ª retorna 429 com Retry-After: 20
+    const controladoresSse: AbortController[] = [];
+    let statusSseOk = 0;
+    let statusNonaSse = 0;
+    let retryAfterNonaSse: string | null = null;
+    try {
+      for (let i = 0; i < 8; i++) {
+        const ctrl = new AbortController();
+        controladoresSse.push(ctrl);
+        const respSse = await fetch(origem + '/api/eventos', {
+          headers: { Cookie: cookie, Accept: 'text/event-stream' },
+          signal: ctrl.signal,
+        });
+        if (respSse.status === 200) statusSseOk++;
+      }
+      const nonaResp = await fetch(origem + '/api/eventos', {
+        headers: { Cookie: cookie, Accept: 'text/event-stream' },
+      });
+      statusNonaSse = nonaResp.status;
+      retryAfterNonaSse = nonaResp.headers.get('retry-after');
+    } finally {
+      for (const ctrl of controladoresSse) ctrl.abort();
+      await new Promise(r => setTimeout(r, 80));
+    }
+    verificar(
+      statusSseOk === 8 && statusNonaSse === 429 && retryAfterNonaSse === '20',
+      'CT-AUS-12: SSE permite 8 conexões simultâneas por usuário e rejeita a 9ª com 429 e Retry-After: 20.'
+    );
+
+    // CT-AUS-13: executarLimpezaPeriodicaDados remove sessões expiradas e eventos WhatsApp >7 dias preservando ativos
+    const { executarLimpezaPeriodicaDados } = await import('../server.js');
+    const idSessaoExp = Buffer.from(randomBytes(32));
+    await pool.query(
+      'INSERT INTO sessao_usuario (identificador, id_usuario, expira_em) VALUES (?, ?, TIMESTAMPADD(MINUTE, -10, UTC_TIMESTAMP()))',
+      [idSessaoExp, adminId]
+    );
+    await executarLimpezaPeriodicaDados();
+    const [restanteSessaoExp] = await pool.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS n FROM sessao_usuario WHERE identificador = ?',
+      [idSessaoExp]
+    );
+    verificar(
+      Number(restanteSessaoExp[0].n) === 0,
+      'CT-AUS-13: executarLimpezaPeriodicaDados expurga sessões expiradas do banco.'
+    );
+
     await pool.query('DELETE FROM prontuario_consulta WHERE paciente_uuid = ?', [pacProntUuid]);
     await pool.query('DELETE FROM agendamento WHERE id_agendamento = ?', [agExcId]);
     await pool.query('DELETE FROM paciente_evolucao WHERE paciente_uuid = ?', [pacProntUuid]);
     await pool.query('DELETE FROM paciente WHERE uuid = ?', [pacProntUuid]);
 
     process.env.NODE_ENV = 'production';
-    const producao = await chamar('/auth/login', 'POST', recepcao, undefined, true);
+    process.env.APP_PUBLIC_URL = origem.replace(/^http:/, 'https:');
+    const loginProdPayload = { email: recepcao.email, senha };
+    const producao = await chamar('/auth/login', 'POST', loginProdPayload, undefined, true);
     const semOrigemProd = await fetch(origem + '/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
-      body: JSON.stringify(recepcao),
+      body: JSON.stringify(loginProdPayload),
     });
     verificar(producao.status === 200 && /; Secure(;|$)/i.test(producao.setCookie) &&
       semOrigemProd.status === 403 &&
-      (await chamar('/auth/login', 'POST', recepcao, undefined, false, true)).status === 403, 'Publicação exige HTTPS, valida Origin estritamente e emite cookie Secure pelo proxy local.');
+      (await chamar('/auth/login', 'POST', loginProdPayload, undefined, false, true)).status === 403, 'Publicação exige HTTPS, valida Origin estritamente e emite cookie Secure pelo proxy local.');
+    let emailProdRecusado = false;
+    try { validarConfiguracaoEmail(); } catch { emailProdRecusado = true; }
+    verificar(emailProdRecusado, 'Produção recusa provedor de e-mail de desenvolvimento/memória.');
+    let mockSmtpProdRecusado = false;
+    try { definirTransportadorSmtpTeste(null); } catch { mockSmtpProdRecusado = true; }
+    verificar(mockSmtpProdRecusado, 'CT-AUS-14: definirTransportadorSmtpTeste é bloqueado fora de NODE_ENV=test.');
     delete process.env.SESSION_SECRET;
     delete process.env.JWT_SECRET;
     let rejeitado = false;
@@ -459,7 +1053,12 @@ export async function testarAcesso(verificar: (ok: boolean, descricao: string) =
     verificar(rejeitado, 'Produção recusa configuração sem segredo.');
   } finally {
     await new Promise<void>(resolve => { servidor.close(() => resolve()); servidor.closeAllConnections(); });
-    for (const chave of ['NODE_ENV', 'TRUST_PROXY_LOOPBACK', 'SESSION_SECRET', 'JWT_SECRET']) {
+    limparEmailsMemoria();
+    limparCacheDnsEmail();
+    for (const chave of [
+      'NODE_ENV', 'TRUST_PROXY_LOOPBACK', 'SESSION_SECRET', 'JWT_SECRET',
+      'EMAIL_PROVEDOR', 'EMAIL_VALIDACAO_DNS', 'EMAIL_COOLDOWN_SEGUNDOS', 'APP_PUBLIC_URL',
+    ]) {
       if (envOriginal[chave] === undefined) delete process.env[chave]; else process.env[chave] = envOriginal[chave];
     }
   }

@@ -1,13 +1,42 @@
 import { Router, type Request, type Response } from 'express';
-import type { RowDataPacket } from 'mysql2';
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import pool, { ErroOperacao } from '../config/database.js';
 import { transacaoAgenda } from '../services/reservasAgenda.js';
 import { registrarErro, sanitizarTexto } from '../middleware/security.js';
-import { idPositivo, responderFalha } from './validacaoAgenda.js';
+import { extrairCodigoErroSql, idPositivo, responderFalha } from './validacaoAgenda.js';
+import { obterDataClinicaISO } from '../utils/validation.js';
 
 const router = Router();
 
-router.get('/profissionais', async (req: Request, res: Response): Promise<any> => {
+interface ProcedimentoVinculoRow extends RowDataPacket {
+  id: number;
+  nome: string;
+  duracao_minutos: number;
+  preco: number | string;
+  duracao_padrao: number;
+  preco_padrao: number | string;
+  categoria_id: number;
+  categoria_nome: string;
+  ativo_global: number;
+  ativo_profissional: number;
+  ativo: number;
+  vinculado: number;
+}
+
+function responderErroProfissionais(res: Response, error: unknown, contexto: string, mensagemInterna: string) {
+  if (error instanceof ErroOperacao) return responderFalha(res, error);
+  const codigo = extrairCodigoErroSql(error);
+  if (codigo === 'ER_ROW_IS_REFERENCED_2') {
+    return res.status(409).json({ sucesso: false, erro: 'Registro com vínculos ou histórico não pode ser excluído.' });
+  }
+  if (codigo === 'ER_DUP_ENTRY') {
+    return res.status(409).json({ sucesso: false, erro: 'Já existe um cadastro com esses dados.' });
+  }
+  registrarErro(contexto, error);
+  return res.status(500).json({ sucesso: false, erro: mensagemInterna });
+}
+
+router.get('/profissionais', async (req: Request, res: Response) => {
   try {
     const { procedimento_id, servico_id } = req.query;
     const procId = procedimento_id || servico_id;
@@ -42,21 +71,17 @@ router.get('/profissionais', async (req: Request, res: Response): Promise<any> =
       return res.json({ sucesso: true, dados: [...profissionais.values()] });
     }
 
-    const [rows] = await pool.query("SELECT id_profissional AS id, nome, COALESCE(especialidade_principal, 'Especialista') AS especialidade, ativo FROM profissional ORDER BY id_profissional ASC");
+    const [rows] = await pool.query<RowDataPacket[]>("SELECT id_profissional AS id, nome, COALESCE(especialidade_principal, 'Especialista') AS especialidade, ativo FROM profissional ORDER BY id_profissional ASC");
     return res.status(200).json({ sucesso: true, dados: rows });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar profissionais:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar profissionais.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao buscar profissionais:', 'Erro interno ao buscar profissionais.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: PATCH & PUT /api/profissionais/:id/status (Alternar status ativo/inativo na grade)
 // ============================================================================
-const handleStatusProfissional = async (req: Request, res: Response): Promise<any> => {
+const handleStatusProfissional = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { ativo } = req.body;
@@ -65,10 +90,10 @@ const handleStatusProfissional = async (req: Request, res: Response): Promise<an
 
     const result = await transacaoAgenda([idPositivo(id)], async conexao => {
       if (!novoStatus) {
-        const [pendentes] = await conexao.query<any[]>("SELECT id_agendamento FROM agendamento WHERE id_profissional = ? AND data >= CURDATE() AND status IN ('Agendado','Confirmado','Reagendado','Na Recepção','Em Atendimento') LIMIT 1", [id]);
+        const [pendentes] = await conexao.query<RowDataPacket[]>("SELECT id_agendamento FROM agendamento WHERE id_profissional = ? AND data >= ? AND status IN ('Agendado','Confirmado','Reagendado','Na Recepção','Em Atendimento') LIMIT 1", [id, obterDataClinicaISO()]);
         if (pendentes.length) throw new ErroOperacao(409, 'Resolva os atendimentos pendentes antes de inativar o profissional.');
       }
-      const [resultado]: any = await conexao.query('UPDATE profissional SET ativo = ? WHERE id_profissional = ?', [novoStatus,id]);
+      const [resultado] = await conexao.query<ResultSetHeader>('UPDATE profissional SET ativo = ? WHERE id_profissional = ?', [novoStatus, id]);
       return resultado;
     });
 
@@ -84,12 +109,8 @@ const handleStatusProfissional = async (req: Request, res: Response): Promise<an
         ativo: novoStatus
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar status do profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao atualizar status do profissional.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao atualizar status do profissional:', 'Erro interno ao atualizar status do profissional.');
   }
 };
 
@@ -99,7 +120,7 @@ router.put('/profissionais/:id/status', handleStatusProfissional);
 // ============================================================================
 // ENDPOINT: POST /api/profissionais (Cadastrar novo profissional/terapeuta)
 // ============================================================================
-router.post('/profissionais', async (req: Request, res: Response): Promise<any> => {
+router.post('/profissionais', async (req: Request, res: Response) => {
   try {
     const { nome, especialidade } = req.body;
 
@@ -115,7 +136,7 @@ router.post('/profissionais', async (req: Request, res: Response): Promise<any> 
       ? sanitizarTexto(especialidade).trim()
       : 'Especialista';
 
-    const [result]: any = await pool.query(
+    const [result] = await pool.query<ResultSetHeader>(
       'INSERT INTO profissional (nome, especialidade_principal, ativo) VALUES (?, ?, 1)',
       [nomeLimpo, especialidadeLimpa]
     );
@@ -130,19 +151,15 @@ router.post('/profissionais', async (req: Request, res: Response): Promise<any> 
         ativo: 1
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao cadastrar profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao cadastrar profissional.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao cadastrar profissional:', 'Erro interno ao cadastrar profissional.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: PUT /api/profissionais/:id (Editar profissional/terapeuta)
 // ============================================================================
-router.put('/profissionais/:id', async (req: Request, res: Response): Promise<any> => {
+router.put('/profissionais/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { nome, especialidade } = req.body;
@@ -159,7 +176,7 @@ router.put('/profissionais/:id', async (req: Request, res: Response): Promise<an
       ? sanitizarTexto(especialidade).trim()
       : 'Especialista';
 
-    const [result]: any = await pool.query(
+    const [result] = await pool.query<ResultSetHeader>(
       'UPDATE profissional SET nome = ?, especialidade_principal = ? WHERE id_profissional = ?',
       [nomeLimpo, especialidadeLimpa, id]
     );
@@ -177,36 +194,31 @@ router.put('/profissionais/:id', async (req: Request, res: Response): Promise<an
         especialidade: especialidadeLimpa
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao atualizar profissional.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao atualizar profissional:', 'Erro interno ao atualizar profissional.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: DELETE /api/profissionais/:id (Excluir profissional/terapeuta)
 // ============================================================================
-router.delete('/profissionais/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/profissionais/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    // Verificar se existem agendamentos vinculados a este profissional
-    const [agendamentos]: any = await pool.query(
+    const [agendamentos] = await pool.query<RowDataPacket[]>(
       'SELECT COUNT(*) as total FROM agendamento WHERE id_profissional = ?',
       [id]
     );
 
-    if (agendamentos[0]?.total > 0) {
+    if (Number(agendamentos[0]?.total || 0) > 0) {
       return res.status(400).json({
         sucesso: false,
         erro: `Não é possível excluir este profissional pois existem ${agendamentos[0].total} agendamento(s) vinculado(s) a ele.`
       });
     }
 
-    const [result]: any = await pool.query('DELETE FROM profissional WHERE id_profissional = ?', [id]);
+    const [result] = await pool.query<ResultSetHeader>('DELETE FROM profissional WHERE id_profissional = ?', [id]);
 
     if (result.affectedRows === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Profissional não encontrado.' });
@@ -216,12 +228,8 @@ router.delete('/profissionais/:id', async (req: Request, res: Response): Promise
       sucesso: true,
       mensagem: 'Profissional excluído com sucesso!'
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao excluir profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao excluir profissional.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao excluir profissional:', 'Erro interno ao excluir profissional.');
   }
 });
 
@@ -238,7 +246,7 @@ function validarEscopoProfissional(req: Request, idProfissional: number) {
 }
 
 async function resolverEspecialidadeProcedimento(
-  conexao: any,
+  conexao: PoolConnection,
   idProfissional: number,
   categoriaIdRaw: unknown,
   novaCategoriaRaw: unknown
@@ -246,22 +254,22 @@ async function resolverEspecialidadeProcedimento(
   const novaCategoria = sanitizarTexto(typeof novaCategoriaRaw === 'string' ? novaCategoriaRaw : '').trim();
   if (novaCategoria) {
     await conexao.query('INSERT IGNORE INTO especialidade (nome, ativo) VALUES (?, 1)', [novaCategoria]);
-    const [catRows]: any = await conexao.query('SELECT id_especialidade FROM especialidade WHERE nome = ? LIMIT 1', [novaCategoria]);
+    const [catRows] = await conexao.query<RowDataPacket[]>('SELECT id_especialidade FROM especialidade WHERE nome = ? LIMIT 1', [novaCategoria]);
     if (catRows.length) return Number(catRows[0].id_especialidade);
   }
   if (categoriaIdRaw !== undefined && categoriaIdRaw !== null && categoriaIdRaw !== '') {
     const catId = idPositivo(categoriaIdRaw);
-    const [catRows]: any = await conexao.query('SELECT id_especialidade FROM especialidade WHERE id_especialidade = ? LIMIT 1', [catId]);
+    const [catRows] = await conexao.query<RowDataPacket[]>('SELECT id_especialidade FROM especialidade WHERE id_especialidade = ? LIMIT 1', [catId]);
     if (!catRows.length) throw new ErroOperacao(404, 'Especialidade/Categoria não encontrada.');
     return catId;
   }
-  const [profs]: any = await conexao.query(
+  const [profs] = await conexao.query<RowDataPacket[]>(
     'SELECT especialidade_principal FROM profissional WHERE id_profissional = ? LIMIT 1',
     [idProfissional]
   );
-  const nomeEsp = sanitizarTexto(profs[0]?.especialidade_principal || 'Geral').trim() || 'Geral';
+  const nomeEsp = sanitizarTexto(String(profs[0]?.especialidade_principal || 'Geral')).trim() || 'Geral';
   await conexao.query('INSERT IGNORE INTO especialidade (nome, ativo) VALUES (?, 1)', [nomeEsp]);
-  const [catRows]: any = await conexao.query('SELECT id_especialidade FROM especialidade WHERE nome = ? LIMIT 1', [nomeEsp]);
+  const [catRows] = await conexao.query<RowDataPacket[]>('SELECT id_especialidade FROM especialidade WHERE nome = ? LIMIT 1', [nomeEsp]);
   return Number(catRows[0].id_especialidade);
 }
 
@@ -269,18 +277,17 @@ async function resolverEspecialidadeProcedimento(
  * GET /api/profissionais/:id/procedimentos
  * CA01: Retorna todos os procedimentos cadastrados na clínica indicando quais estão vinculados ao profissional.
  */
-router.get('/profissionais/:id/procedimentos', async (req: Request, res: Response): Promise<any> => {
+router.get('/profissionais/:id/procedimentos', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     validarEscopoProfissional(req, id);
 
-    // Verificar se o profissional existe
-    const [profs]: any = await pool.query("SELECT id_profissional AS id, nome, COALESCE(especialidade_principal, 'Especialista') AS especialidade FROM profissional WHERE id_profissional = ?", [id]);
+    const [profs] = await pool.query<RowDataPacket[]>("SELECT id_profissional AS id, nome, COALESCE(especialidade_principal, 'Especialista') AS especialidade FROM profissional WHERE id_profissional = ?", [id]);
     if (profs.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Profissional não encontrado.' });
     }
 
-    const [rows]: any = await pool.query(`
+    const [rows] = await pool.query<ProcedimentoVinculoRow[]>(`
       SELECT 
         p.id_procedimento AS id,
         p.nome,
@@ -305,8 +312,8 @@ router.get('/profissionais/:id/procedimentos', async (req: Request, res: Respons
       ORDER BY p.nome ASC
     `, [id]);
 
-    const vinculados = rows.filter((r: any) => r.vinculado === 1);
-    const procedimento_ids = vinculados.filter((r: any) => r.ativo === 1).map((r: any) => r.id);
+    const vinculados = rows.filter(r => r.vinculado === 1);
+    const procedimento_ids = vinculados.filter(r => r.ativo === 1).map(r => r.id);
 
     return res.status(200).json({
       sucesso: true,
@@ -315,12 +322,8 @@ router.get('/profissionais/:id/procedimentos', async (req: Request, res: Respons
       vinculados,
       procedimento_ids
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar procedimentos do profissional:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar procedimentos do profissional.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao buscar procedimentos do profissional:', 'Erro interno ao buscar procedimentos do profissional.');
   }
 });
 
@@ -328,7 +331,7 @@ router.get('/profissionais/:id/procedimentos', async (req: Request, res: Respons
  * PUT /api/profissionais/:id/procedimentos
  * CA01 & CA02: Atualiza a lista completa de procedimentos vinculados ao profissional.
  */
-router.put('/profissionais/:id/procedimentos', async (req: Request, res: Response): Promise<any> => {
+router.put('/profissionais/:id/procedimentos', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     validarEscopoProfissional(req, id);
@@ -357,7 +360,7 @@ router.put('/profissionais/:id/procedimentos', async (req: Request, res: Respons
  * Permite ao profissional criar um novo procedimento já vinculado automaticamente à sua agenda,
  * ou vincular um procedimento existente por procedimento_id/servico_id.
  */
-router.post('/profissionais/:id/procedimentos', async (req: Request, res: Response): Promise<any> => {
+router.post('/profissionais/:id/procedimentos', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     validarEscopoProfissional(req, id);
@@ -388,7 +391,7 @@ router.post('/profissionais/:id/procedimentos', async (req: Request, res: Respon
           req.body.categoria_id,
           req.body.nova_categoria
         );
-        const [ins]: any = await conexao.query(
+        const [ins] = await conexao.query<ResultSetHeader>(
           'INSERT INTO procedimento (id_especialidade, nome, duracao_minutos, preco, ativo) VALUES (?, ?, ?, ?, 1)',
           [categoriaId, nomeSanitizado, duracaoVal, precoVal]
         );
@@ -433,7 +436,7 @@ router.post('/profissionais/:id/procedimentos', async (req: Request, res: Respon
     }
 
     await transacaoAgenda([id], async conexao => {
-      const [rows] = await conexao.query<any[]>('SELECT id_procedimento FROM procedimento WHERE id_procedimento = ? AND ativo = 1 FOR SHARE', [procedimento]);
+      const [rows] = await conexao.query<RowDataPacket[]>('SELECT id_procedimento FROM procedimento WHERE id_procedimento = ? AND ativo = 1 FOR SHARE', [procedimento]);
       if (!rows.length) throw new ErroOperacao(400, 'Procedimento inválido ou inativo.');
       await conexao.query(
         `INSERT INTO profissional_procedimento
@@ -456,7 +459,7 @@ router.post('/profissionais/:id/procedimentos', async (req: Request, res: Respon
  * (nunca altera a tabela global procedimento nem cria especialidades globais).
  * Para ADMIN: pode atualizar o vínculo individual ou o catálogo conforme campos enviados.
  */
-const atualizarProcedimentoDoProfissional = async (req: Request, res: Response): Promise<any> => {
+const atualizarProcedimentoDoProfissional = async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     const procedimentoId = idPositivo(req.params.procedimentoId);
@@ -465,7 +468,7 @@ const atualizarProcedimentoDoProfissional = async (req: Request, res: Response):
     const isProfissional = req.usuario?.perfil === 'PROFISSIONAL';
 
     const atualizado = await transacaoAgenda([id], async conexao => {
-      const [vinculo]: any = await conexao.query(
+      const [vinculo] = await conexao.query<RowDataPacket[]>(
         `SELECT duracao_minutos_profissional, preco_profissional, ativo_profissional
          FROM profissional_procedimento
          WHERE id_profissional = ? AND id_procedimento = ?
@@ -476,7 +479,7 @@ const atualizarProcedimentoDoProfissional = async (req: Request, res: Response):
         throw new ErroOperacao(404, 'Este procedimento não está vinculado à sua agenda.');
       }
 
-      const [atuais]: any = await conexao.query(
+      const [atuais] = await conexao.query<RowDataPacket[]>(
         'SELECT id_procedimento, id_especialidade, nome, duracao_minutos, preco, ativo FROM procedimento WHERE id_procedimento = ? FOR SHARE',
         [procedimentoId]
       );
@@ -502,30 +505,11 @@ const atualizarProcedimentoDoProfissional = async (req: Request, res: Response):
         ? (req.body.ativo === 1 || req.body.ativo === true ? 1 : 0)
         : Number(vinculoAtual.ativo_profissional ?? 1);
 
-      if (isProfissional) {
-        if (req.body.nova_categoria !== undefined && String(req.body.nova_categoria).trim()) {
-          throw new ErroOperacao(403, 'Apenas administradores podem criar categorias globais.');
-        }
-        // Altera EXCLUSIVAMENTE as configurações individuais deste profissional
-        await conexao.query(
-          `UPDATE profissional_procedimento
-           SET duracao_minutos_profissional = ?, preco_profissional = ?, ativo_profissional = ?
-           WHERE id_profissional = ? AND id_procedimento = ?`,
-          [duracaoFinal, precoFinal, ativoFinal, id, procedimentoId]
-        );
-        return {
-          id: procedimentoId,
-          categoria_id: Number(atual.id_especialidade),
-          nome: atual.nome,
-          duracao_minutos: duracaoFinal,
-          preco: precoFinal,
-          ativo: atual.ativo === 1 && ativoFinal === 1 ? 1 : 0,
-          ativo_profissional: ativoFinal,
-          ativo_global: Number(atual.ativo),
-        };
+      if (isProfissional && req.body.nova_categoria !== undefined && String(req.body.nova_categoria).trim()) {
+        throw new ErroOperacao(403, 'Apenas administradores podem criar categorias globais.');
       }
 
-      // Fluxo administrativo explícito: atualiza também override individual do vínculo
+      // Altera exclusivamente as configurações individuais do vínculo profissional_procedimento
       await conexao.query(
         `UPDATE profissional_procedimento
          SET duracao_minutos_profissional = ?, preco_profissional = ?, ativo_profissional = ?
@@ -564,13 +548,13 @@ router.patch('/profissionais/:id/procedimentos/:procedimentoId', atualizarProced
  * DELETE /api/profissionais/:id/procedimentos/:procedimentoId
  * CA02: Remove vínculo pontual de um procedimento do profissional.
  */
-router.delete('/profissionais/:id/procedimentos/:procedimentoId', async (req: Request, res: Response): Promise<any> => {
+router.delete('/profissionais/:id/procedimentos/:procedimentoId', async (req: Request, res: Response) => {
   try {
     const id = idPositivo(req.params.id);
     validarEscopoProfissional(req, id);
     const procedimento = idPositivo(req.params.procedimentoId);
     await transacaoAgenda([id], async conexao => {
-      const [resultado]: any = await conexao.query('DELETE FROM profissional_procedimento WHERE id_profissional = ? AND id_procedimento = ?', [id, procedimento]);
+      const [resultado] = await conexao.query<ResultSetHeader>('DELETE FROM profissional_procedimento WHERE id_profissional = ? AND id_procedimento = ?', [id, procedimento]);
       if (!resultado.affectedRows) throw new ErroOperacao(404, 'Vínculo não encontrado.');
     });
     return res.json({ sucesso: true, mensagem: 'Vínculo removido com sucesso!' });
@@ -580,11 +564,11 @@ router.delete('/profissionais/:id/procedimentos/:procedimentoId', async (req: Re
  * GET /api/servicos/:id/profissionais e GET /api/procedimentos/:id/profissionais
  * CA03: Retorna somente profissionais habilitados para realizar o procedimento.
  */
-const handleProfissionaisPorServico = async (req: Request, res: Response): Promise<any> => {
+const handleProfissionaisPorServico = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    const [rows]: any = await pool.query(`
+    const [rows] = await pool.query<RowDataPacket[]>(`
       SELECT 
         p.id_profissional AS id, 
         p.nome, 
@@ -604,12 +588,8 @@ const handleProfissionaisPorServico = async (req: Request, res: Response): Promi
       procedimento_id: Number(id),
       dados: rows
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return responderFalha(res, error);
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar profissionais vinculados ao procedimento:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar profissionais do procedimento.' });
+  } catch (error: unknown) {
+    return responderErroProfissionais(res, error, 'Erro ao buscar profissionais vinculados ao procedimento:', 'Erro interno ao buscar profissionais do procedimento.');
   }
 };
 

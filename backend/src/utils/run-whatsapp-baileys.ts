@@ -1,16 +1,16 @@
+import '../config/ambiente.js';
 import '../config/webcrypto.js';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import zlib from 'node:zlib';
-import dotenv from 'dotenv';
 import qrcode from 'qrcode-terminal';
-import { testarConexao } from '../config/database.js';
+import { isAmbienteDesenvolvimentoOuTeste } from '../config/ambiente.js';
+import pool, { testarConexao } from '../config/database.js';
+import { validarConfiguracaoSessao } from '../middleware/auth.js';
 import { iniciarLembretes } from '../services/comunicacoes.js';
 import { WhatsAppBaileysConnector, loadWhatsAppBaileysConfigFromEnv } from '../services/whatsappBaileys.js';
 import { createWhatsAppClinicRepository } from '../services/whatsappClinicRepository.js';
 import { registrarConectorWhatsApp } from '../services/whatsappRuntime.js';
-
-dotenv.config();
 
 const require = createRequire(import.meta.url);
 const QRCode = require('qrcode-terminal/vendor/QRCode');
@@ -83,16 +83,25 @@ function writeQrPng(qrText: string, outputPath: string): void {
 }
 
 async function main() {
+  if (!isAmbienteDesenvolvimentoOuTeste()) {
+    validarConfiguracaoSessao();
+  }
   const config = loadWhatsAppBaileysConfigFromEnv();
   const qrImagePath = process.env.WHATSAPP_QR_IMAGE_PATH?.trim();
-  const dbModeEnv = (process.env.WHATSAPP_DB_MODE || 'auto').trim().toLowerCase();
+  const dbModeEnv = (process.env.WHATSAPP_DB_MODE || 'mysql').trim().toLowerCase();
 
-  let repositoryMode: 'memory' | 'mysql' = 'memory';
-  if (dbModeEnv === 'mysql') {
-    repositoryMode = 'mysql';
-  } else if (dbModeEnv === 'auto') {
+  let repositoryMode: 'memory' | 'mysql' = 'mysql';
+  if (dbModeEnv === 'memory') {
+    if (!isAmbienteDesenvolvimentoOuTeste()) {
+      throw new Error('WHATSAPP_DB_MODE=memory não é permitido fora de desenvolvimento/teste.');
+    }
+    repositoryMode = 'memory';
+  } else {
     const dbOk = await testarConexao();
-    repositoryMode = dbOk ? 'mysql' : 'memory';
+    if (!dbOk) {
+      throw new Error('Não foi possível conectar ao MySQL para iniciar o conector WhatsApp (fallback para memória desativado).');
+    }
+    repositoryMode = 'mysql';
   }
 
   console.info(
@@ -118,14 +127,19 @@ async function main() {
   });
   registrarConectorWhatsApp(connector);
   await connector.start();
-  if (repositoryMode === 'mysql') {
-    iniciarLembretes();
-  }
+  const timerLembretes = repositoryMode === 'mysql' ? iniciarLembretes() : null;
 
+  let encerrando = false;
   const shutdown = async () => {
+    if (encerrando) return;
+    encerrando = true;
     console.info('[WhatsApp Baileys Runner] Encerrando conector com seguranca...');
+    if (timerLembretes) clearInterval(timerLembretes);
     registrarConectorWhatsApp(null);
-    await connector.stop();
+    await connector.stop().catch(() => {});
+    if (repositoryMode === 'mysql') {
+      await pool.end().catch(() => {});
+    }
     process.exit(0);
   };
 

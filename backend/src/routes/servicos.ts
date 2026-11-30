@@ -1,24 +1,39 @@
+import type { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { Router, type Request, type Response } from 'express';
 import pool, { ErroOperacao } from '../config/database.js';
 import { sanitizarTexto, validarIdNumerico, registrarErro } from '../middleware/security.js';
+import { extrairCodigoErroSql } from './validacaoAgenda.js';
+
 const router = Router();
-router.get('/categorias', async (_req: Request, res: Response): Promise<any> => {
+
+function responderErroServicos(res: Response, error: unknown, contexto: string, mensagemInterna: string) {
+  if (error instanceof ErroOperacao) {
+    return res.status(error.status).json({ sucesso: false, erro: error.message });
+  }
+  const codigo = extrairCodigoErroSql(error);
+  if (codigo === 'ER_ROW_IS_REFERENCED_2') {
+    return res.status(409).json({ sucesso: false, erro: 'Registro com vínculos ou histórico não pode ser excluído.' });
+  }
+  if (codigo === 'ER_DUP_ENTRY') {
+    return res.status(409).json({ sucesso: false, erro: 'Já existe um cadastro com esses dados.' });
+  }
+  registrarErro(contexto, error);
+  return res.status(500).json({ sucesso: false, erro: mensagemInterna });
+}
+
+router.get('/categorias', async (_req: Request, res: Response) => {
   try {
-    const [rows] = await pool.query('SELECT id_especialidade AS id, nome FROM especialidade ORDER BY nome');
+    const [rows] = await pool.query<RowDataPacket[]>('SELECT id_especialidade AS id, nome FROM especialidade ORDER BY nome');
     return res.status(200).json({ sucesso: true, dados: rows });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar categorias:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar categorias.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao buscar categorias:', 'Erro interno ao buscar categorias.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: POST /api/categorias (Criar uma nova categoria)
 // ============================================================================
-router.post('/categorias', async (req: Request, res: Response): Promise<any> => {
+router.post('/categorias', async (req: Request, res: Response) => {
   try {
     const { nome } = req.body;
     if (!nome || !nome.trim()) {
@@ -30,25 +45,21 @@ router.post('/categorias', async (req: Request, res: Response): Promise<any> => 
       return res.status(400).json({ sucesso: false, erro: 'Nome da categoria contém caracteres inválidos.' });
     }
 
-    const [result] = await pool.query('INSERT INTO especialidade (nome) VALUES (?)', [nomeSanitizado]);
+    const [result] = await pool.query<ResultSetHeader>('INSERT INTO especialidade (nome) VALUES (?)', [nomeSanitizado]);
     return res.status(201).json({
       sucesso: true,
       mensagem: 'Categoria criada com sucesso!',
-      dados: { id: (result as any).insertId, nome: nomeSanitizado }
+      dados: { id: result.insertId, nome: nomeSanitizado }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao criar categoria:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao criar categoria.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao criar categoria:', 'Erro interno ao criar categoria.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: PUT /api/categorias/:id (Atualizar o nome de uma categoria)
 // ============================================================================
-router.put('/categorias/:id', async (req: Request, res: Response): Promise<any> => {
+router.put('/categorias/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { nome } = req.body;
@@ -62,8 +73,8 @@ router.put('/categorias/:id', async (req: Request, res: Response): Promise<any> 
       return res.status(400).json({ sucesso: false, erro: 'Nome da categoria contém caracteres inválidos.' });
     }
 
-    const [existente] = await pool.query('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [id]);
-    if ((existente as any[]).length === 0) {
+    const [existente] = await pool.query<RowDataPacket[]>('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [id]);
+    if (existente.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Categoria não encontrada.' });
     }
 
@@ -74,24 +85,20 @@ router.put('/categorias/:id', async (req: Request, res: Response): Promise<any> 
       mensagem: 'Categoria atualizada com sucesso!',
       dados: { id: Number(id), nome: nomeSanitizado }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar categoria:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao atualizar categoria.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao atualizar categoria:', 'Erro interno ao atualizar categoria.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: DELETE /api/categorias/:id (Excluir uma categoria e serviços vinculados)
 // ============================================================================
-router.delete('/categorias/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/categorias/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
-    const [existente] = await pool.query('SELECT id_especialidade AS id, nome FROM especialidade WHERE id_especialidade = ?', [id]);
-    if ((existente as any[]).length === 0) {
+    const [existente] = await pool.query<RowDataPacket[]>('SELECT id_especialidade AS id, nome FROM especialidade WHERE id_especialidade = ?', [id]);
+    if (existente.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Categoria não encontrada.' });
     }
 
@@ -101,23 +108,18 @@ router.delete('/categorias/:id', async (req: Request, res: Response): Promise<an
       sucesso: true,
       mensagem: 'Categoria excluída com sucesso!'
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao excluir categoria:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao excluir categoria.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao excluir categoria:', 'Erro interno ao excluir categoria.');
   }
 });
 
 // ============================================================================
-// ============================================================================
 // ENDPOINT: GET /api/servicos (Listar todos os serviços - suporta filtro de ativos - IK-95)
 // ============================================================================
-router.get('/servicos', async (req: Request, res: Response): Promise<any> => {
+router.get('/servicos', async (req: Request, res: Response) => {
   try {
     const { apenas_ativos, ativos, profissional_id } = req.query;
-    const params: any[] = [];
+    const params: (string | number)[] = [];
     const filtrarPorProfissional = profissional_id !== undefined && profissional_id !== '';
     let sql = filtrarPorProfissional
       ? `
@@ -155,20 +157,17 @@ router.get('/servicos', async (req: Request, res: Response): Promise<any> => {
 
     sql += ' ORDER BY s.nome';
 
-    const [rows] = await pool.query(sql, params);
+    const [rows] = await pool.query<RowDataPacket[]>(sql, params);
     return res.status(200).json({ sucesso: true, dados: rows });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao buscar serviços:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao buscar serviços.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao buscar serviços:', 'Erro interno ao buscar serviços.');
   }
 });
 
+// ============================================================================
 // ENDPOINT: POST /api/servicos (Criar um novo serviço)
 // ============================================================================
-router.post('/servicos', async (req: Request, res: Response): Promise<any> => {
+router.post('/servicos', async (req: Request, res: Response) => {
   try {
     const { categoria_id, nome, preco, duracao_minutos } = req.body;
 
@@ -197,13 +196,12 @@ router.post('/servicos', async (req: Request, res: Response): Promise<any> => {
       });
     }
 
-    // Verificar se a categoria existe
-    const [categorias] = await pool.query('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [categoria_id]);
-    if ((categorias as any[]).length === 0) {
+    const [categorias] = await pool.query<RowDataPacket[]>('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [categoria_id]);
+    if (categorias.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Categoria nao encontrada.' });
     }
 
-    const [result] = await pool.query(
+    const [result] = await pool.query<ResultSetHeader>(
       'INSERT INTO procedimento (id_especialidade, nome, preco, duracao_minutos) VALUES (?, ?, ?, ?)',
       [categoria_id, nomeSanitizado, precoVal, duracaoVal]
     );
@@ -212,27 +210,22 @@ router.post('/servicos', async (req: Request, res: Response): Promise<any> => {
       sucesso: true,
       mensagem: 'Serviço criado com sucesso!',
       dados: {
-        id: (result as any).insertId,
+        id: result.insertId,
         categoria_id,
         nome: nomeSanitizado,
         preco: precoVal,
         duracao_minutos: duracaoVal
       }
     });
-
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao criar serviço:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao criar serviço.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao criar serviço:', 'Erro interno ao criar serviço.');
   }
 });
 
 // ============================================================================
 // ENDPOINT: PUT /api/servicos/:id (Editar um serviço existente)
 // ============================================================================
-router.put('/servicos/:id', async (req: Request, res: Response): Promise<any> => {
+router.put('/servicos/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
@@ -267,15 +260,13 @@ router.put('/servicos/:id', async (req: Request, res: Response): Promise<any> =>
       });
     }
 
-    // Verificar se o serviço existe
-    const [servicos] = await pool.query('SELECT id_procedimento AS id FROM procedimento WHERE id_procedimento = ?', [id]);
-    if ((servicos as any[]).length === 0) {
+    const [servicos] = await pool.query<RowDataPacket[]>('SELECT id_procedimento AS id FROM procedimento WHERE id_procedimento = ?', [id]);
+    if (servicos.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Servico nao encontrado.' });
     }
 
-    // Verificar se a categoria existe
-    const [categorias] = await pool.query('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [categoria_id]);
-    if ((categorias as any[]).length === 0) {
+    const [categorias] = await pool.query<RowDataPacket[]>('SELECT id_especialidade AS id FROM especialidade WHERE id_especialidade = ?', [categoria_id]);
+    if (categorias.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Categoria nao encontrada.' });
     }
 
@@ -295,21 +286,15 @@ router.put('/servicos/:id', async (req: Request, res: Response): Promise<any> =>
         duracao_minutos: duracaoVal
       }
     });
-
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar serviço:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao atualizar serviço.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao atualizar serviço:', 'Erro interno ao atualizar serviço.');
   }
 });
 
 // ============================================================================
-// ============================================================================
 // ENDPOINT: PATCH & PUT /api/servicos/:id/status (Inativar ou reativar procedimento - IK-95)
 // ============================================================================
-const handleStatusServico = async (req: Request, res: Response): Promise<any> => {
+const handleStatusServico = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     if (!validarIdNumerico(id)) {
@@ -319,7 +304,7 @@ const handleStatusServico = async (req: Request, res: Response): Promise<any> =>
     const { ativo } = req.body;
     const novoStatus = (ativo === 1 || ativo === true) ? 1 : 0;
 
-    const [result]: any = await pool.query(
+    const [result] = await pool.query<ResultSetHeader>(
       'UPDATE procedimento SET ativo = ? WHERE id_procedimento = ?',
       [novoStatus, id]
     );
@@ -338,12 +323,8 @@ const handleStatusServico = async (req: Request, res: Response): Promise<any> =>
         ativo: novoStatus
       }
     });
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao atualizar status do serviço:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao atualizar status do serviço.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao atualizar status do serviço:', 'Erro interno ao atualizar status do serviço.');
   }
 };
 router.patch('/servicos/:id/status', handleStatusServico);
@@ -352,7 +333,7 @@ router.put('/servicos/:id/status', handleStatusServico);
 // ============================================================================
 // ENDPOINT: DELETE /api/servicos/:id (Inativar procedimento sem perder histórico - IK-95)
 // ============================================================================
-router.delete('/servicos/:id', async (req: Request, res: Response): Promise<any> => {
+router.delete('/servicos/:id', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
 
@@ -360,13 +341,11 @@ router.delete('/servicos/:id', async (req: Request, res: Response): Promise<any>
       return res.status(400).json({ sucesso: false, erro: 'ID do serviço inválido.' });
     }
 
-    // Verificar se o serviço existe
-    const [servicos]: any = await pool.query('SELECT id_procedimento AS id, nome, ativo FROM procedimento WHERE id_procedimento = ?', [id]);
+    const [servicos] = await pool.query<RowDataPacket[]>('SELECT id_procedimento AS id, nome, ativo FROM procedimento WHERE id_procedimento = ?', [id]);
     if (servicos.length === 0) {
       return res.status(404).json({ sucesso: false, erro: 'Serviço não encontrado.' });
     }
 
-    // Inativação lógica (Soft-delete): preserva histórico de agendamentos e integridade referencial
     await pool.query('UPDATE procedimento SET ativo = 0 WHERE id_procedimento = ?', [id]);
 
     return res.status(200).json({
@@ -377,17 +356,9 @@ router.delete('/servicos/:id', async (req: Request, res: Response): Promise<any>
         ativo: 0
       }
     });
-
-  } catch (error: any) {
-    if (error instanceof ErroOperacao) return res.status(error.status).json({sucesso:false,erro:error.message});
-    if (error.code === 'ER_ROW_IS_REFERENCED_2') return res.status(409).json({ sucesso:false, erro:'Registro com vínculos ou histórico não pode ser excluído.' });
-    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ sucesso:false, erro:'Já existe um cadastro com esses dados.' });
-    registrarErro('Erro ao inativar serviço:', error);
-    return res.status(500).json({ sucesso: false, erro: 'Erro interno ao inativar serviço.' });
+  } catch (error: unknown) {
+    return responderErroServicos(res, error, 'Erro ao inativar serviço:', 'Erro interno ao inativar serviço.');
   }
 });
-
-// ENDPOINT: GET /api/disponibilidade (Buscar horários disponíveis - Matriz Dinâmica)
-// ============================================================================
 
 export default router;

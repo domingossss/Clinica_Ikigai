@@ -1,3 +1,4 @@
+import './config/ambiente.js';
 import './config/webcrypto.js';
 import { registrarCapacidadeHoje } from './services/capacidadeAgenda.js';
 import express from 'express';
@@ -7,7 +8,6 @@ import dashboardRoutes from './routes/dashboardRoutes.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import dotenv from 'dotenv';
 import agendamentosRouter from './routes/agendamentos.js';
 import authRouter from './routes/auth.js';
 import usuariosRouter from './routes/usuarios.js';
@@ -20,49 +20,75 @@ import { WhatsAppBaileysConnector, loadWhatsAppBaileysConfigFromEnv } from './se
 import { createWhatsAppClinicRepository } from './services/whatsappClinicRepository.js';
 import { registrarConectorWhatsApp } from './services/whatsappRuntime.js';
 import { exigirAutenticacao, exigirSenhaAtualizada, validarConfiguracaoSessao } from './middleware/auth.js';
-import pool, { testarConexao } from './config/database.js';
-import { acompanharAlteracoes, aguardarPublicacoesPendentes, encerrarTodasConexoesSse, notificarAlteracoes } from './services/alteracoesClinica.js';
-
-// Carregar variáveis de ambiente do .env
-dotenv.config();
+import { registrarErro } from './middleware/security.js';
+import { fecharTransporteEmail, validarConfiguracaoEmail } from './services/emailService.js';
+import { limparTokensExpirados } from './services/tokensUsuario.js';
+import pool, { testarConexao, validarConfiguracaoBancoProducao } from './config/database.js';
+import {
+  extrairOrigemValida,
+  isAmbienteDesenvolvimentoOuTeste,
+  isModoProducao,
+  isOrigemLocalEstrita,
+  isServidorSeguroEstrito,
+  obterOrigemPropriaConfiavel,
+  obterOrigensPermitidas,
+  validarAmbienteBootServidor,
+} from './config/ambiente.js';
+import {
+  acompanharAlteracoes,
+  aguardarPublicacoesPendentes,
+  encerrarTodasConexoesSse,
+  notificarAlteracoes,
+} from './services/alteracoesClinica.js';
 
 export const app = express();
-if (process.env.TRUST_PROXY_LOOPBACK === 'true') app.set('trust proxy', 'loopback');
+
+// Configuração de proxy reverso: suporta TRUST_PROXY_CIDRS ou TRUST_PROXY_LOOPBACK
+const trustProxyCidrs = (process.env.TRUST_PROXY_CIDRS || '')
+  .split(',')
+  .map(item => item.trim())
+  .filter(Boolean);
+if (trustProxyCidrs.length > 0) {
+  app.set('trust proxy', trustProxyCidrs);
+} else if (process.env.TRUST_PROXY_LOOPBACK === 'true') {
+  app.set('trust proxy', 'loopback');
+}
+
 const PORT = process.env.PORT || 3000;
 
 // ============================================================================
 // SECURITY MIDDLEWARE LAYER
 // ============================================================================
 
-// 1. Helmet: define headers de seguranca HTTP automaticamente
-//    (X-Content-Type-Options, X-Frame-Options, X-XSS-Protection, HSTS, CSP, etc.)
+// 1. Helmet: define headers de segurança HTTP e CSP estrita compatível com Google Fonts
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
       scriptSrc: ["'self'"],
-      styleSrc: ["'self'", "'unsafe-inline'"],
-      imgSrc: ["'self'", "data:", "https:"],
-      connectSrc: ["'self'", "https://viacep.com.br"],
-      fontSrc: ["'self'", "https:", "data:"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      imgSrc: ["'self'", 'data:'],
+      connectSrc: ["'self'", 'https://viacep.com.br'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
       objectSrc: ["'none'"],
-      frameAncestors: ["'none'"]
-    }
+      frameAncestors: ["'none'"],
+    },
   },
-  crossOriginEmbedderPolicy: false // Necessario para APIs REST
+  referrerPolicy: { policy: 'no-referrer' },
+  crossOriginEmbedderPolicy: false,
 }));
 
-// 2. Rate Limiting: protecao contra brute force e DDoS na camada de aplicacao
+// 2. Rate Limiting: proteção contra brute force e abuso na camada de aplicação
 const limiter = rateLimit({
-  skip: req => req.path === '/eventos',
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000'), // Janela de 1 minuto
-  max: parseInt(process.env.RATE_LIMIT_MAX || '100'),              // Max 100 requisicoes por IP
-  standardHeaders: true,  // Retorna headers RateLimit-* padrao
-  legacyHeaders: false,   // Desabilita headers X-RateLimit-* antigos
+  skip: req => req.path === '/eventos' || (process.env.NODE_ENV === 'test' && process.env.TESTAR_RATE_LIMIT !== 'true'),
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || '60000', 10),
+  max: parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
+  standardHeaders: true,
+  legacyHeaders: false,
   message: {
     sucesso: false,
-    erro: 'Limite de requisicoes excedido. Tente novamente em alguns minutos.'
-  }
+    erro: 'Limite de requisicoes excedido. Tente novamente em alguns minutos.',
+  },
 });
 const eventosLimiter = rateLimit({
   windowMs: 60_000,
@@ -71,58 +97,44 @@ const eventosLimiter = rateLimit({
   legacyHeaders: false,
   message: {
     sucesso: false,
-    erro: 'Limite de conexões de atualização excedido. Aguarde um momento.'
-  }
+    erro: 'Limite de conexões de atualização excedido. Aguarde um momento.',
+  },
 });
 const healthLimiter = rateLimit({
   windowMs: 60_000,
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { status: 'limite_excedido' }
+  message: { status: 'limite_excedido' },
 });
 app.use('/api', (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
 app.use('/api', limiter);
 app.use('/api/eventos', eventosLimiter);
 
-// 3. Configuração do CORS com origens dinamicas do .env
-const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:5173')
-  .split(',')
-  .map(origin => origin.trim())
-  .filter(Boolean);
-const allowedOriginsSet = new Set(allowedOrigins);
-
-function extrairOrigemValida(urlOuOrigem?: string): string | null {
-  if (!urlOuOrigem) return null;
-  try {
-    return new URL(urlOuOrigem).origin;
-  } catch {
-    return null;
-  }
-}
-
-function isOrigemLocalEstrita(origem?: string): boolean {
-  if (!origem) return true;
-  try {
-    const parsed = new URL(origem);
-    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-  } catch {
-    return false;
-  }
-}
-
+// 3. Configuração do CORS com allowlist explícita (sem fallback localhost em produção)
 app.use(cors({
-  origin: allowedOrigins,
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const permitidas = new Set(obterOrigensPermitidas());
+    if (permitidas.has(origin)) return callback(null, true);
+    return callback(null, false);
+  },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization'],
-  credentials: true
+  credentials: true,
 }));
 
 app.use('/api', (req, res, next) => {
   const origin = req.get('origin');
-  const ownOrigin = req.protocol + '://' + req.get('host');
-  if (origin && origin !== ownOrigin && !allowedOriginsSet.has(origin)) {
-    res.status(403).json({ sucesso:false, erro:'Origem não permitida.' }); return;
+  if (!origin) {
+    next();
+    return;
+  }
+  const permitidas = new Set(obterOrigensPermitidas());
+  const ownOrigin = obterOrigemPropriaConfiavel(req.protocol, req.get('host'));
+  if (origin !== ownOrigin && !permitidas.has(origin)) {
+    res.status(403).json({ sucesso: false, erro: 'Origem não permitida.' });
+    return;
   }
   next();
 });
@@ -137,7 +149,7 @@ app.use((req, res, next) => {
   return jsonPadrao(req, res, next);
 });
 
-// 5. Desabilitar header X-Powered-By (nao vazar tecnologia do servidor)
+// 5. Desabilitar header X-Powered-By
 app.disable('x-powered-by');
 
 // 6. Verificação estrita de Origem/Referer para métodos mutativos (proteção Anti-CSRF)
@@ -146,18 +158,19 @@ app.use((req, res, next) => {
     const origin = req.get('origin');
     const referer = req.get('referer');
     const site = req.get('sec-fetch-site');
-    const ownOrigin = `${req.protocol}://${req.get('host')}`;
+    const permitidas = new Set(obterOrigensPermitidas());
+    const ownOrigin = obterOrigemPropriaConfiavel(req.protocol, req.get('host'));
 
-    // Em desenvolvimento/teste, aceita apenas chamadas sem Origin ou estritamente de localhost/127.0.0.1
-    if (process.env.NODE_ENV !== 'production' && isOrigemLocalEstrita(origin)) {
+    // Em desenvolvimento/teste explícito, aceita chamadas locais (sem Origin de testes/CLI ou loopback)
+    if (isAmbienteDesenvolvimentoOuTeste() && (!origin || isOrigemLocalEstrita(origin))) {
       return next();
     }
 
     if (site === 'same-origin') return next();
     const origemExata = extrairOrigemValida(origin);
-    if (origemExata && (origemExata === ownOrigin || allowedOriginsSet.has(origemExata))) return next();
+    if (origemExata && ((ownOrigin && origemExata === ownOrigin) || permitidas.has(origemExata))) return next();
     const refererOrigin = extrairOrigemValida(referer);
-    if (!origin && refererOrigin && (refererOrigin === ownOrigin || allowedOriginsSet.has(refererOrigin))) return next();
+    if (!origin && refererOrigin && ((ownOrigin && refererOrigin === ownOrigin) || permitidas.has(refererOrigin))) return next();
 
     res.status(403).json({ sucesso: false, erro: 'Origem ou site não autorizado para operação mutativa.' });
     return;
@@ -169,7 +182,6 @@ app.use((req, res, next) => {
 // ROTAS DA API
 // ============================================================================
 
-// Registro de rotas da API
 app.use('/api/auth', authRouter);
 
 let ultimoHealthOkMs = 0;
@@ -185,16 +197,19 @@ async function verificarSaude(_req: express.Request, res: express.Response) {
     ultimoHealthOkMs = agora;
     ultimoHealthStatus = true;
     res.json({ status: 'OK' });
-  } catch {
+  } catch (erro) {
+    registrarErro('[Health] Falha ao verificar conexão com MySQL:', erro);
     ultimoHealthOkMs = agora;
     ultimoHealthStatus = false;
     res.status(503).json({ status: 'indisponivel' });
   }
 }
 app.get('/api/health', healthLimiter, verificarSaude);
-if (process.env.NODE_ENV !== 'production' && process.env.WHATSAPP_MODE === 'simulation') {
+
+if (isAmbienteDesenvolvimentoOuTeste() && process.env.WHATSAPP_MODE === 'simulation') {
   app.use('/api/integracoes/whatsapp', createWhatsAppSimulationRouter(new WhatsAppSimulationService(new SimulatedMessageProvider())));
 }
+
 app.use('/api', exigirAutenticacao, exigirSenhaAtualizada, controlarPermissoesApi, notificarAlteracoes);
 app.use('/api/usuarios', usuariosRouter);
 app.use('/api/dashboard', dashboardRoutes);
@@ -206,31 +221,57 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ sucesso: false, erro: 'Rota não encontrada.' });
 });
 
-// Rota de Healthcheck
 app.get('/health', healthLimiter, verificarSaude);
 
 // O mesmo servidor entrega o site compilado e a API.
 const siteDirectory = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../frontend/dist');
-app.use(express.static(siteDirectory));
+app.use(express.static(siteDirectory, {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('index.html')) {
+      res.setHeader('Cache-Control', 'no-cache');
+    }
+  },
+}));
 app.get('*', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(siteDirectory, 'index.html'), err => { if (err) next(err); });
 });
 
-app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (err?.type === 'entity.too.large' || err?.status === 413) {
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const errObj = (typeof err === 'object' && err !== null ? err : {}) as { type?: string; status?: number };
+  if (errObj.type === 'entity.too.large' || errObj.status === 413) {
     res.status(413).json({
       sucesso: false,
       erro: 'Os dados enviados ultrapassam o tamanho máximo permitido. Reduza o texto e tente novamente.',
     });
     return;
   }
-  if (err?.type === 'entity.parse.failed') {
+  if (errObj.type === 'entity.parse.failed') {
     res.status(400).json({ sucesso: false, erro: 'Formato JSON inválido na requisição.' });
     return;
   }
-  console.error('[API]', { codigo: err?.code || err?.name || 'ERRO_INTERNO' });
-  res.status(err?.status || 500).json({ sucesso: false, erro: 'Não foi possível processar a solicitação.' });
+  registrarErro('[API] Erro não tratado:', err);
+  res.status(errObj.status || 500).json({ sucesso: false, erro: 'Não foi possível processar a solicitação.' });
 });
+
+// ============================================================================
+// ROTINA DE EXPURGO PERIÓDICO (LGPD / HIGIENE DE SESSÕES E EVENTOS)
+// ============================================================================
+export async function executarLimpezaPeriodicaDados(): Promise<void> {
+  await limparTokensExpirados();
+  await pool.query('DELETE FROM sessao_usuario WHERE expira_em <= UTC_TIMESTAMP()');
+  // Expurga sessões e eventos WhatsApp expirados (mantém 7 dias para auditoria de transbordo/idempotência)
+  await pool.query(
+    'DELETE FROM whatsapp_sessao_conversa WHERE expira_em < DATE_SUB(NOW(), INTERVAL 7 DAY)'
+  ).catch((erro: unknown) => {
+    if ((erro as { code?: string })?.code !== 'ER_NO_SUCH_TABLE') registrarErro('[Limpeza] Falha ao limpar whatsapp_sessao_conversa:', erro);
+  });
+  await pool.query(
+    'DELETE FROM whatsapp_evento_processado WHERE expira_em < DATE_SUB(NOW(), INTERVAL 7 DAY)'
+  ).catch((erro: unknown) => {
+    if ((erro as { code?: string })?.code !== 'ER_NO_SUCH_TABLE') registrarErro('[Limpeza] Falha ao limpar whatsapp_evento_processado:', erro);
+  });
+}
 
 // ============================================================================
 // INICIALIZACAO
@@ -238,46 +279,64 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
 
 async function bootstrap() {
   console.log('[Server] Iniciando servidor da Clinica Ikigai...');
-  
+
+  validarAmbienteBootServidor();
+  validarConfiguracaoBancoProducao();
   validarConfiguracaoSessao();
-  // Testar conexão física com o MySQL
+  validarConfiguracaoEmail();
+
   const dbConnected = await testarConexao();
-  
   if (!dbConnected) {
-  console.warn('[Server] Banco indisponível. As operações retornarão erro até a conexão ser restabelecida.');
+    console.warn('[Server] Banco indisponível no boot. As operações retornarão erro até a conexão ser restabelecida.');
   }
 
-  await registrarCapacidadeHoje().catch(() => console.error('[Capacidade] Não foi possível registrar a capacidade diária.'));
+  await registrarCapacidadeHoje().catch(erro => registrarErro('[Capacidade] Falha ao registrar capacidade diária no boot:', erro));
+  void executarLimpezaPeriodicaDados().catch(erro => registrarErro('[Limpeza] Falha na limpeza periódica inicial:', erro));
+
   const timerCapacidade = setInterval(() => {
-    void registrarCapacidadeHoje().catch(() => console.error('[Capacidade] Falha ao registrar capacidade.'));
-  }, 60000);
+    void registrarCapacidadeHoje().catch(erro => registrarErro('[Capacidade] Falha ao registrar capacidade:', erro));
+  }, 60_000);
   timerCapacidade.unref();
-  iniciarLembretes();
+
+  const timerLimpezaDados = setInterval(() => {
+    void executarLimpezaPeriodicaDados().catch(erro => registrarErro('[Limpeza] Falha na limpeza periódica:', erro));
+  }, 6 * 60 * 60_000);
+  timerLimpezaDados.unref();
+
+  const timerLembretes = iniciarLembretes();
 
   let baileysConnector: WhatsAppBaileysConnector | null = null;
-  const httpServer = app.listen(Number(PORT), process.env.HOST || '127.0.0.1', () => {
-    console.log(`[Server] API REST ativa em http://localhost:${PORT}`);
-    console.log(`[Server] Healthcheck: http://localhost:${PORT}/health`);
+  const hostBind = process.env.HOST || '127.0.0.1';
+  const httpServer = app.listen(Number(PORT), hostBind, () => {
+    const origens = obterOrigensPermitidas();
+    console.log(`[Server] API REST ativa em http://${hostBind}:${PORT} (modo=${isServidorSeguroEstrito() ? 'producao-estrita' : process.env.NODE_ENV})`);
+    console.log(`[Server] Healthcheck: http://${hostBind}:${PORT}/health`);
     console.log(`[Security] Helmet ativo | Rate limit: ${process.env.RATE_LIMIT_MAX || 100} req/min | Body limit: 10kb (100kb prontuário)`);
-    console.log(`[Security] CORS origins: ${allowedOrigins.join(', ')}`);
+    console.log(`[Security] CORS origins: ${origens.join(', ') || '(nenhuma externa)'}`);
 
-    // Inicialização não bloqueante do conector Baileys (somente quando explicitamente habilitado)
+    // Inicialização não bloqueante do conector Baileys (NUNCA faz fallback silencioso para mockStore em memória)
     const baileysConfig = loadWhatsAppBaileysConfigFromEnv();
     if (baileysConfig.mode === 'baileys' && baileysConfig.enabled) {
-      const dbModeEnv = (process.env.WHATSAPP_DB_MODE || 'auto').trim().toLowerCase();
-      const repoMode: 'memory' | 'mysql' =
-        dbModeEnv === 'mysql' ? 'mysql' : dbModeEnv === 'memory' ? 'memory' : dbConnected ? 'mysql' : 'memory';
+      const dbModeEnv = (process.env.WHATSAPP_DB_MODE || 'mysql').trim().toLowerCase();
+      if (dbModeEnv === 'memory' && !isAmbienteDesenvolvimentoOuTeste()) {
+        registrarErro('[WhatsApp Baileys] Recusado iniciar com WHATSAPP_DB_MODE=memory fora de desenvolvimento/teste.', new Error('WHATSAPP_DB_MODE=memory proibido em produção'));
+        return;
+      }
+      const repoMode: 'memory' | 'mysql' = dbModeEnv === 'memory' && isAmbienteDesenvolvimentoOuTeste() ? 'memory' : 'mysql';
+      if (isModoProducao() && !dbConnected) {
+        console.warn('[WhatsApp Baileys] MySQL indisponível no boot; conector mantido em modo mysql (sem fallback para memória).');
+      }
       baileysConnector = new WhatsAppBaileysConnector(baileysConfig, {
         repository: createWhatsAppClinicRepository(repoMode),
         onConnected: () => {
-          void processarFila().catch(() => {
-            console.error('[Comunicação] Falha ao processar a fila ao conectar o WhatsApp.');
+          void processarFila().catch(erro => {
+            registrarErro('[Comunicação] Falha ao processar a fila ao conectar o WhatsApp:', erro);
           });
-        }
+        },
       });
       registrarConectorWhatsApp(baileysConnector);
-      void baileysConnector.start().catch(() => {
-        console.error('[WhatsApp Baileys] Falha controlada ao inicializar conector.');
+      void baileysConnector.start().catch(erro => {
+        registrarErro('[WhatsApp Baileys] Falha controlada ao inicializar conector:', erro);
       });
     } else {
       console.log(`[WhatsApp] Modo ativo: ${baileysConfig.mode} (conector Baileys desabilitado por padrao).`);
@@ -289,22 +348,32 @@ async function bootstrap() {
     if (encerrando) return;
     encerrando = true;
     clearInterval(timerCapacidade);
+    clearInterval(timerLimpezaDados);
+    if (timerLembretes) clearInterval(timerLembretes);
     encerrarTodasConexoesSse();
-    if (baileysConnector) {
+    fecharTransporteEmail();
+    const conectorParaEncerrar = baileysConnector;
+    if (conectorParaEncerrar) {
       registrarConectorWhatsApp(null);
-      void baileysConnector.stop();
     }
     httpServer.close(() => {
-      void aguardarPublicacoesPendentes()
+      void Promise.allSettled([
+        conectorParaEncerrar ? conectorParaEncerrar.stop() : Promise.resolve(),
+        aguardarPublicacoesPendentes(),
+      ])
         .finally(() => pool.end().catch(() => {}))
         .finally(() => { process.exit(0); });
     });
-    setTimeout(() => { void pool.end().catch(() => {}).finally(() => { process.exit(1); }); }, 10_000).unref();
+    setTimeout(() => process.exit(0), 5000).unref();
   };
-  process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  void bootstrap().catch(err => { console.error('[Server]', err.message); process.exitCode = 1; });
+const isEntrypoint = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntrypoint) {
+  bootstrap().catch(erro => {
+    registrarErro('[Server] Falha crítica durante bootstrap:', erro);
+    process.exit(1);
+  });
 }

@@ -142,7 +142,7 @@ export function loadWhatsAppBaileysConfigFromEnv(env: NodeJS.ProcessEnv = proces
 
 let libsignalNoiseSuppressed = false;
 export function suppressLibsignalConsoleNoise(): void {
-  if (libsignalNoiseSuppressed) return;
+  if (libsignalNoiseSuppressed || process.env.WHATSAPP_SUPPRESS_LIBSIGNAL_NOISE !== 'true') return;
   libsignalNoiseSuppressed = true;
   const shouldSuppress = (firstArg: unknown) =>
     typeof firstArg === 'string' &&
@@ -228,20 +228,30 @@ export function extractNormalizedConversation(key: WAMessageKey | undefined): {
   return null;
 }
 
+interface ConteudoMensagemWA {
+  conversation?: string | null;
+  extendedTextMessage?: { text?: string | null } | null;
+  ephemeralMessage?: { message?: ConteudoMensagemWA | null } | null;
+  viewOnceMessage?: { message?: ConteudoMensagemWA | null } | null;
+  viewOnceMessageV2?: { message?: ConteudoMensagemWA | null } | null;
+  viewOnceMessageV2Extension?: { message?: ConteudoMensagemWA | null } | null;
+  editedMessage?: { message?: ConteudoMensagemWA | null } | null;
+}
+
 export function extractTextFromWAMessage(msg: WAMessage): string | null {
-  let content: Record<string, any> | null | undefined = msg.message as Record<string, any> | null | undefined;
+  let content: ConteudoMensagemWA | null | undefined = msg.message as ConteudoMensagemWA | null | undefined;
   if (!content) return null;
 
   // Desembrulha mensagens temporárias (ephemeral), visualização única ou editadas
   for (let depth = 0; depth < 3 && content; depth++) {
-    const wrapped =
+    const wrapped: ConteudoMensagemWA | null | undefined =
       content.ephemeralMessage?.message ??
       content.viewOnceMessage?.message ??
       content.viewOnceMessageV2?.message ??
       content.viewOnceMessageV2Extension?.message ??
       content.editedMessage?.message;
     if (!wrapped || typeof wrapped !== 'object') break;
-    content = wrapped as Record<string, any>;
+    content = wrapped;
   }
 
   if (typeof content?.conversation === 'string' && content.conversation.trim().length > 0) {

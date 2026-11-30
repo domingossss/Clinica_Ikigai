@@ -1,6 +1,7 @@
 import GradeClinica from './GradeClinica';
-import { apiFetch } from '../api';
+import { apiFetch, lerJsonSeguro } from '../api';
 import { useClinicUpdates } from '../services/clinicUpdates';
+import { parsePrecoBrl } from '../utils/parsePrecoBrl';
 import { useState, useEffect, useRef, useCallback } from 'react';
 import Swal from 'sweetalert2';
 
@@ -11,9 +12,14 @@ interface Categoria {
   nome: string;
 }
 
-interface ServicoResumo {
+interface ServicoItem {
   id: number;
   categoria_id: number;
+  categoria_nome?: string;
+  nome: string;
+  duracao_minutos: number;
+  preco: number;
+  ativo?: number | boolean;
 }
 
 export interface ProfissionalItem {
@@ -49,16 +55,34 @@ interface ServicosAgendamentosProps {
 
 export default function ServicosAgendamentos({
   onProfissionaisAtualizados,
+  onStatusServicoAlterado,
   isAdmin = false
 }: ServicosAgendamentosProps) {
-  const [subAba, setSubAba] = useState<'excecoes' | 'especialidades'>('excecoes');
+  const [subAba, setSubAba] = useState<'excecoes' | 'procedimentos' | 'especialidades'>('excecoes');
 
-  // Especialidades / Categorias
+  // Especialidades / Categorias & Procedimentos Globais
   const [categorias, setCategorias] = useState<Categoria[]>([]);
-  const [servicosResumo, setServicosResumo] = useState<ServicoResumo[]>([]);
+  const [servicosResumo, setServicosResumo] = useState<ServicoItem[]>([]);
   const [novaCategoriaNome, setNovaCategoriaNome] = useState('');
   const [loadingEspecialidades, setLoadingEspecialidades] = useState(true);
   const [submittingCategoria, setSubmittingCategoria] = useState(false);
+
+  // Formulário de Procedimentos Globais (ADMIN - POST/PUT/PATCH /api/servicos)
+  const [editandoServicoId, setEditandoServicoId] = useState<number | null>(null);
+  const [servicoForm, setServicoForm] = useState({
+    categoria_id: '',
+    nome: '',
+    duracao_minutos: '60',
+    preco: '200,00',
+  });
+  const [submittingServico, setSubmittingServico] = useState(false);
+  const [alterandoStatusServicoId, setAlterandoStatusServicoId] = useState<number | null>(null);
+
+  // Travas síncronas contra duplo clique
+  const submittingCatRef = useRef(false);
+  const submittingExcRef = useRef(false);
+  const submittingServRef = useRef(false);
+  const acaoItemRef = useRef(false);
 
   // Profissionais (para filtro opcional em Exceções)
   const [profissionais, setProfissionais] = useState<ProfissionalItem[]>([]);
@@ -76,14 +100,25 @@ export default function ServicosAgendamentos({
     id_profissional: ''
   });
 
-  // Toasts
+  // Toasts com cleanup seguro
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach(t => window.clearTimeout(t));
+      timers.clear();
+    };
+  }, []);
+
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts(prev => [...prev, { id, message, type }]);
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts(prev => prev.filter(t => t.id !== id));
     }, 4500);
+    toastTimersRef.current.set(id, timer);
   }, []);
 
   const consultas = useRef<Record<string, AbortController>>({});
@@ -98,15 +133,15 @@ export default function ServicosAgendamentos({
     const controller = iniciarConsulta('especialidades');
     return Promise.all(['categorias', 'servicos'].map(async recurso => {
       const res = await apiFetch('/api/' + recurso, { signal: controller.signal });
-      const json = await res.json();
-      if (!res.ok || !json.sucesso || !Array.isArray(json.dados)) {
-        throw new Error(json.erro || 'Falha ao consultar ' + recurso);
+      const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: unknown[] }>(res);
+      if (!res.ok || !json?.sucesso || !Array.isArray(json.dados)) {
+        throw new Error(json?.erro || 'Falha ao consultar ' + recurso);
       }
       return json.dados;
     })).then(([categoriasNovas, servicosNovos]) => {
       if (controller.signal.aborted) return;
-      setCategorias(categoriasNovas);
-      setServicosResumo(servicosNovos);
+      setCategorias(categoriasNovas as Categoria[]);
+      setServicosResumo(servicosNovos as ServicoItem[]);
     }).catch((erro: unknown) => {
       if (controller.signal.aborted) return;
       showToast(erro instanceof Error ? erro.message : 'Não foi possível atualizar as especialidades.', 'error');
@@ -118,9 +153,9 @@ export default function ServicosAgendamentos({
   const carregarProfissionais = useCallback(() => {
     const controller = iniciarConsulta('profissionais');
     return apiFetch('/api/profissionais', { signal: controller.signal }).then(async res => {
-      const data = await res.json();
-      if (!res.ok || !data.sucesso || !Array.isArray(data.dados)) {
-        throw new Error(data.erro || 'Falha ao consultar profissionais.');
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: ProfissionalItem[] }>(res);
+      if (!res.ok || !data?.sucesso || !Array.isArray(data.dados)) {
+        throw new Error(data?.erro || 'Falha ao consultar profissionais.');
       }
       if (!controller.signal.aborted) setProfissionais(data.dados);
     }).catch((erro: unknown) => {
@@ -132,9 +167,9 @@ export default function ServicosAgendamentos({
   const carregarExcecoes = useCallback(() => {
     const controller = iniciarConsulta('excecoes');
     return apiFetch('/api/excecoes', { signal: controller.signal }).then(async res => {
-      const data = await res.json();
-      if (!res.ok || !data.sucesso || !Array.isArray(data.dados)) {
-        throw new Error(data.erro || 'Falha ao consultar exceções.');
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: ExcecaoItem[] }>(res);
+      if (!res.ok || !data?.sucesso || !Array.isArray(data.dados)) {
+        throw new Error(data?.erro || 'Falha ao consultar exceções.');
       }
       if (!controller.signal.aborted) setExcecoes(data.dados);
     }).catch((erro: unknown) => {
@@ -163,11 +198,111 @@ export default function ServicosAgendamentos({
   }, ['servicos', 'categorias', 'profissionais', 'excecoes']);
 
   // ==========================================
+  // AÇÕES DE PROCEDIMENTOS GLOBAIS (ADMIN)
+  // ==========================================
+  const limparFormularioServico = () => {
+    setEditandoServicoId(null);
+    setServicoForm({ categoria_id: '', nome: '', duracao_minutos: '60', preco: '200,00' });
+  };
+
+  const handleSalvarServico = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submittingServRef.current) return;
+
+    const categoriaId = Number(servicoForm.categoria_id);
+    const nomeLimpo = servicoForm.nome.trim();
+    const duracaoVal = Number(servicoForm.duracao_minutos);
+    const precoVal = parsePrecoBrl(servicoForm.preco);
+
+    if (!Number.isInteger(categoriaId) || categoriaId <= 0) {
+      showToast('Selecione a especialidade do procedimento.', 'error');
+      return;
+    }
+    if (nomeLimpo.length < 2) {
+      showToast('Informe um nome válido para o procedimento.', 'error');
+      return;
+    }
+    if (!Number.isInteger(duracaoVal) || duracaoVal <= 0 || duracaoVal > 1440 || duracaoVal % 5 !== 0) {
+      showToast('A duração deve ser um múltiplo de 5 minutos (entre 5 e 1440).', 'error');
+      return;
+    }
+    if (precoVal === null) {
+      showToast('Informe um preço válido (ex.: 200,00 ou 1.200,50).', 'error');
+      return;
+    }
+
+    submittingServRef.current = true;
+    setSubmittingServico(true);
+    try {
+      const url = editandoServicoId ? `/api/servicos/${editandoServicoId}` : '/api/servicos';
+      const method = editandoServicoId ? 'PUT' : 'POST';
+      const res = await apiFetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          categoria_id: categoriaId,
+          nome: nomeLimpo,
+          duracao_minutos: duracaoVal,
+          preco: precoVal,
+        }),
+      });
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; mensagem?: string }>(res);
+      if (res.ok && data?.sucesso) {
+        showToast(
+          data.mensagem || (editandoServicoId ? 'Procedimento atualizado com sucesso!' : 'Procedimento cadastrado com sucesso!'),
+          'success'
+        );
+        limparFormularioServico();
+        await carregarEspecialidades();
+        onProfissionaisAtualizados?.();
+      } else {
+        showToast(data?.erro || 'Erro ao salvar procedimento.', 'error');
+      }
+    } catch (err) {
+      console.error(err);
+      showToast('Erro de rede ao salvar procedimento.', 'error');
+    } finally {
+      submittingServRef.current = false;
+      setSubmittingServico(false);
+    }
+  };
+
+  const handleToggleStatusServico = async (srv: ServicoItem) => {
+    if (acaoItemRef.current) return;
+    const novoAtivo = srv.ativo === 0 || srv.ativo === false ? 1 : 0;
+    acaoItemRef.current = true;
+    setAlterandoStatusServicoId(srv.id);
+    try {
+      const res = await apiFetch(`/api/servicos/${srv.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ativo: novoAtivo }),
+      });
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; mensagem?: string }>(res);
+      if (res.ok && data?.sucesso) {
+        showToast(data.mensagem || 'Status do procedimento atualizado!', 'success');
+        onStatusServicoAlterado?.({ id: srv.id, ativo: novoAtivo });
+        await carregarEspecialidades();
+        onProfissionaisAtualizados?.();
+      } else {
+        showToast(data?.erro || 'Erro ao alterar status do procedimento.', 'error');
+      }
+    } catch (err) {
+      console.error(err);
+      showToast('Erro de rede ao alterar status do procedimento.', 'error');
+    } finally {
+      acaoItemRef.current = false;
+      setAlterandoStatusServicoId(null);
+    }
+  };
+
+  // ==========================================
   // AÇÕES DE ESPECIALIDADES / CATEGORIAS
   // ==========================================
   const handleCriarCategoria = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!novaCategoriaNome.trim()) return;
+    if (submittingCatRef.current || !novaCategoriaNome.trim()) return;
+    submittingCatRef.current = true;
     setSubmittingCategoria(true);
     try {
       const res = await apiFetch('/api/categorias', {
@@ -175,96 +310,105 @@ export default function ServicosAgendamentos({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ nome: novaCategoriaNome.trim() })
       });
-      const data = await res.json();
-      if (data.sucesso) {
-        setCategorias(prev => [...prev, data.dados].sort((a, b) => a.nome.localeCompare(b.nome)));
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: Categoria }>(res);
+      if (res.ok && data?.sucesso && data.dados) {
+        setCategorias(prev => [...prev, data.dados!].sort((a, b) => a.nome.localeCompare(b.nome)));
         setNovaCategoriaNome('');
         showToast('Especialidade cadastrada com sucesso!', 'success');
         onProfissionaisAtualizados?.();
       } else {
-        showToast(data.erro || 'Erro ao criar especialidade.', 'error');
+        showToast(data?.erro || 'Erro ao criar especialidade.', 'error');
       }
     } catch (err) {
       console.error(err);
       showToast('Erro de rede ao criar especialidade.', 'error');
     } finally {
+      submittingCatRef.current = false;
       setSubmittingCategoria(false);
     }
   };
 
   const handleEditarCategoria = async (catId: number, nomeAtual: string) => {
-    const { value: novoNome } = await Swal.fire({
-      title: 'Editar Especialidade',
-      input: 'text',
-      inputLabel: 'Novo nome da especialidade',
-      inputValue: nomeAtual,
-      showCancelButton: true,
-      confirmButtonText: 'Salvar',
-      cancelButtonText: 'Cancelar',
-      confirmButtonColor: '#262B6B',
-      cancelButtonColor: '#6B7280',
-      inputValidator: value => {
-        if (!value || !value.trim()) {
-          return 'O nome da especialidade não pode ficar vazio.';
+    if (acaoItemRef.current) return;
+    acaoItemRef.current = true;
+    try {
+      const { value: novoNome } = await Swal.fire({
+        title: 'Editar Especialidade',
+        input: 'text',
+        inputLabel: 'Novo nome da especialidade',
+        inputValue: nomeAtual,
+        showCancelButton: true,
+        confirmButtonText: 'Salvar',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#262B6B',
+        cancelButtonColor: '#6B7280',
+        inputValidator: value => {
+          if (!value || !value.trim()) {
+            return 'O nome da especialidade não pode ficar vazio.';
+          }
+          return null;
         }
-        return null;
-      }
-    });
+      });
 
-    if (novoNome && novoNome.trim() && novoNome.trim() !== nomeAtual) {
-      try {
+      if (novoNome && novoNome.trim() && novoNome.trim() !== nomeAtual) {
         const res = await apiFetch(`/api/categorias/${catId}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ nome: novoNome.trim() })
         });
-        const data = await res.json();
-        if (data.sucesso) {
+        const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
+        if (res.ok && data?.sucesso) {
           showToast('Especialidade atualizada com sucesso!', 'success');
           void carregarEspecialidades();
           onProfissionaisAtualizados?.();
         } else {
-          showToast(data.erro || 'Falha ao atualizar especialidade.', 'error');
+          showToast(data?.erro || 'Falha ao atualizar especialidade.', 'error');
         }
-      } catch (err) {
-        console.error(err);
-        showToast('Erro de rede ao atualizar especialidade.', 'error');
       }
+    } catch (err) {
+      console.error(err);
+      showToast('Erro de rede ao atualizar especialidade.', 'error');
+    } finally {
+      acaoItemRef.current = false;
     }
   };
 
   const handleExcluirCategoria = async (catId: number, nome: string) => {
-    const qtdProcedimentos = servicosResumo.filter(s => s.categoria_id === catId).length;
-    const textoAviso = qtdProcedimentos > 0
-      ? `Atenção: Existem ${qtdProcedimentos} procedimento(s) vinculado(s) a esta especialidade. Ao excluí-la, os procedimentos e agendamentos vinculados também podem ser removidos.`
-      : 'Tem certeza de que deseja excluir esta especialidade? Esta ação não poderá ser desfeita.';
-
-    const result = await Swal.fire({
-      titleText: `Excluir "${nome}"?`,
-      text: textoAviso,
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonColor: '#ef4444',
-      cancelButtonColor: '#6B7280',
-      confirmButtonText: 'Sim, excluir!',
-      cancelButtonText: 'Cancelar'
-    });
-
-    if (!result.isConfirmed) return;
-
+    if (acaoItemRef.current) return;
+    acaoItemRef.current = true;
     try {
+      const qtdProcedimentos = servicosResumo.filter(s => s.categoria_id === catId).length;
+      const textoAviso = qtdProcedimentos > 0
+        ? `Atenção: Existem ${qtdProcedimentos} procedimento(s) vinculado(s) a esta especialidade. Ao excluí-la, os procedimentos e agendamentos vinculados também podem ser removidos.`
+        : 'Tem certeza de que deseja excluir esta especialidade? Esta ação não poderá ser desfeita.';
+
+      const result = await Swal.fire({
+        titleText: `Excluir "${nome}"?`,
+        text: textoAviso,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#ef4444',
+        cancelButtonColor: '#6B7280',
+        confirmButtonText: 'Sim, excluir!',
+        cancelButtonText: 'Cancelar'
+      });
+
+      if (!result.isConfirmed) return;
+
       const res = await apiFetch(`/api/categorias/${catId}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.sucesso) {
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
+      if (res.ok && data?.sucesso) {
         showToast('Especialidade excluída com sucesso!', 'success');
         void carregarEspecialidades();
         onProfissionaisAtualizados?.();
       } else {
-        showToast(data.erro || 'Erro ao excluir especialidade.', 'error');
+        showToast(data?.erro || 'Erro ao excluir especialidade.', 'error');
       }
     } catch (err) {
       console.error(err);
       showToast('Erro de rede ao excluir especialidade.', 'error');
+    } finally {
+      acaoItemRef.current = false;
     }
   };
 
@@ -273,10 +417,19 @@ export default function ServicosAgendamentos({
   // ==========================================
   const handleCriarExcecao = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingExcRef.current) return;
     if (!excecaoForm.data || !excecaoForm.motivo.trim()) {
       showToast('Preencha a data e o motivo da exceção.', 'error');
       return;
     }
+    if (
+      excecaoForm.tipo_excecao === 'Horario_Especial' &&
+      (!excecaoForm.horario_inicio || !excecaoForm.horario_fim || excecaoForm.horario_inicio >= excecaoForm.horario_fim)
+    ) {
+      showToast('Em horário especial, o horário de término deve ser posterior ao de início.', 'error');
+      return;
+    }
+    submittingExcRef.current = true;
     setSubmittingExcecao(true);
     try {
       const res = await apiFetch('/api/excecoes', {
@@ -291,8 +444,8 @@ export default function ServicosAgendamentos({
           id_profissional: excecaoForm.id_profissional ? Number(excecaoForm.id_profissional) : null
         })
       });
-      const data = await res.json();
-      if (data.sucesso) {
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
+      if (res.ok && data?.sucesso) {
         showToast('Exceção cadastrada com sucesso!', 'success');
         setExcecaoForm({
           data: '',
@@ -304,58 +457,64 @@ export default function ServicosAgendamentos({
         });
         void carregarExcecoes();
       } else {
-        showToast(data.erro || 'Erro ao cadastrar exceção.', 'error');
+        showToast(data?.erro || 'Erro ao cadastrar exceção.', 'error');
       }
     } catch (err) {
       console.error(err);
       showToast('Erro de rede ao salvar exceção.', 'error');
     } finally {
+      submittingExcRef.current = false;
       setSubmittingExcecao(false);
     }
   };
 
   const handleExcluirExcecao = async (id: number) => {
-    const result = await Swal.fire({
-      title: 'Remover Exceção?',
-      text: 'A data voltará a seguir a grade de funcionamento padrão.',
-      icon: 'question',
-      showCancelButton: true,
-      confirmButtonColor: '#262B6B',
-      cancelButtonColor: '#6B7280',
-      confirmButtonText: 'Sim, remover',
-      cancelButtonText: 'Cancelar'
-    });
-    if (!result.isConfirmed) return;
-
+    if (acaoItemRef.current) return;
+    acaoItemRef.current = true;
     try {
+      const result = await Swal.fire({
+        title: 'Remover Exceção?',
+        text: 'A data voltará a seguir a grade de funcionamento padrão.',
+        icon: 'question',
+        showCancelButton: true,
+        confirmButtonColor: '#262B6B',
+        cancelButtonColor: '#6B7280',
+        confirmButtonText: 'Sim, remover',
+        cancelButtonText: 'Cancelar'
+      });
+      if (!result.isConfirmed) return;
+
       const res = await apiFetch(`/api/excecoes/${id}`, { method: 'DELETE' });
-      const data = await res.json();
-      if (data.sucesso) {
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
+      if (res.ok && data?.sucesso) {
         showToast('Exceção removida com sucesso!', 'success');
         void carregarExcecoes();
       } else {
-        showToast(data.erro || 'Erro ao remover exceção.', 'error');
+        showToast(data?.erro || 'Erro ao remover exceção.', 'error');
       }
     } catch (err) {
       console.error(err);
       showToast('Erro de rede ao remover exceção.', 'error');
+    } finally {
+      acaoItemRef.current = false;
     }
   };
 
   return (
     <div className="min-h-screen bg-light-gray text-dark font-sans p-2 sm:p-6">
       {/* Toast Notifications */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-3 max-w-sm w-full">
+      <div role="region" aria-label="Notificações de configurações" aria-live="polite" className="fixed top-20 right-5 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none">
         {toasts.map(toast => (
           <div
             key={toast.id}
-            className={`p-4 rounded-2xl shadow-premium border flex items-start gap-3 backdrop-blur-md animate-in slide-in-from-right duration-300 ${
-              toast.type === 'success' ? 'bg-primary/10 border-primary/30 text-primary-dark' :
-              toast.type === 'error' ? 'bg-red-500/10 border-red-500/30 text-red-700' :
+            role={toast.type === 'error' ? 'alert' : 'status'}
+            className={`pointer-events-auto p-4 rounded-2xl shadow-premium border flex items-start gap-3 backdrop-blur-md animate-in slide-in-from-right duration-300 ${
+              toast.type === 'success' ? 'bg-emerald-50/95 border-emerald-300 text-emerald-900' :
+              toast.type === 'error' ? 'bg-red-50/95 border-red-300 text-red-800' :
               'bg-white/95 border-gray/10 text-dark'
             }`}
           >
-            <span className="text-sm font-bold">
+            <span className="text-sm font-bold" aria-hidden="true">
               {toast.type === 'success' && '✓'}
               {toast.type === 'error' && '!'}
               {toast.type === 'info' && 'i'}
@@ -365,10 +524,10 @@ export default function ServicosAgendamentos({
         ))}
       </div>
 
-      {/* Sub-Navegação Superior: Funcionamento & Exceções | Especialidades */}
+      {/* Sub-Navegação Superior: Funcionamento & Exceções | Procedimentos | Especialidades */}
       <div className="max-w-7xl mx-auto mb-6">
         <div className="bg-white p-2 rounded-2xl shadow-premium border border-gray/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2 p-1 bg-light-gray rounded-xl">
+          <div className="flex items-center gap-2 p-1 bg-light-gray rounded-xl flex-wrap">
             <button
               type="button"
               onClick={() => {
@@ -381,7 +540,7 @@ export default function ServicosAgendamentos({
                   : 'text-gray hover:text-dark hover:bg-white/50'
               }`}
             >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
               </svg>
               Funcionamento &amp; Exceções
@@ -391,6 +550,31 @@ export default function ServicosAgendamentos({
                 {excecoes.length}
               </span>
             </button>
+
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSubAba('procedimentos');
+                  void carregarEspecialidades();
+                }}
+                className={`px-4 py-2 text-xs font-bold rounded-lg transition-all cursor-pointer flex items-center gap-2 ${
+                  subAba === 'procedimentos'
+                    ? 'bg-white text-primary shadow-xs font-extrabold'
+                    : 'text-gray hover:text-dark hover:bg-white/50'
+                }`}
+              >
+                <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                </svg>
+                Procedimentos
+                <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
+                  subAba === 'procedimentos' ? 'bg-primary/10 text-primary' : 'bg-gray/10 text-gray'
+                }`}>
+                  {servicosResumo.length}
+                </span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -404,7 +588,7 @@ export default function ServicosAgendamentos({
                   : 'text-gray hover:text-dark hover:bg-white/50'
               }`}
             >
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z" />
               </svg>
               Especialidades
@@ -417,11 +601,11 @@ export default function ServicosAgendamentos({
           </div>
 
           <div className="flex items-center gap-2 px-3 text-xs text-gray font-medium flex-wrap">
-            <span className="flex h-2 w-2 relative">
+            <span className="flex h-2 w-2 relative" aria-hidden="true">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
             </span>
-            <span>Procedimentos são gerenciados por cada profissional em &ldquo;Meus Procedimentos&rdquo;</span>
+            <span>A administração cadastra os procedimentos globais; cada profissional personaliza preços e durações em &ldquo;Meus Procedimentos&rdquo;.</span>
           </div>
         </div>
       </div>
@@ -473,8 +657,9 @@ export default function ServicosAgendamentos({
                 {excecaoForm.tipo_excecao === 'Horario_Especial' && (
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1 notranslate" translate="no">Inicio</label>
+                      <label htmlFor="excecao-inicio" className="block text-xs font-bold text-dark mb-1">Início</label>
                       <input
+                        id="excecao-inicio"
                         type="time"
                         value={excecaoForm.horario_inicio}
                         onChange={e => setExcecaoForm(prev => ({ ...prev, horario_inicio: e.target.value }))}
@@ -482,8 +667,9 @@ export default function ServicosAgendamentos({
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1 notranslate" translate="no">Termino</label>
+                      <label htmlFor="excecao-fim" className="block text-xs font-bold text-dark mb-1">Término</label>
                       <input
+                        id="excecao-fim"
                         type="time"
                         value={excecaoForm.horario_fim}
                         onChange={e => setExcecaoForm(prev => ({ ...prev, horario_fim: e.target.value }))}
@@ -633,7 +819,7 @@ export default function ServicosAgendamentos({
               </form>
 
               <div className="mt-5 p-3.5 rounded-xl bg-secondary/10 border border-secondary/25 text-[11px] text-dark/80 leading-relaxed">
-                <strong>Descentralização ativa:</strong> cada profissional cadastra e gerencia seus próprios procedimentos (com duração e valor) diretamente em <strong>Meus Procedimentos</strong>, vinculando-os automaticamente à sua agenda.
+                <strong>Fluxo de procedimentos:</strong> a administração cadastra o catálogo global na aba <strong>Procedimentos</strong>, e cada profissional vincula e personaliza seus preços e durações em <strong>Meus Procedimentos</strong>.
               </div>
             </div>
           </div>
@@ -691,6 +877,197 @@ export default function ServicosAgendamentos({
                             </button>
                           </div>
                         )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* ABA: PROCEDIMENTOS GLOBAIS (ADMIN - POST/PUT/PATCH /api/servicos)         */}
+      {/* ========================================================================= */}
+      {isAdmin && subAba === 'procedimentos' && (
+        <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-8 animate-in fade-in duration-200">
+          <div className="lg:col-span-1">
+            <div className="bg-white p-6 rounded-2xl shadow-premium border border-gray/5">
+              <h2 className="text-lg font-bold text-dark mb-1">
+                {editandoServicoId ? 'Editar Procedimento' : 'Novo Procedimento'}
+              </h2>
+              <p className="text-xs text-gray mb-5">
+                Cadastre os procedimentos do catálogo da clínica para que os profissionais possam vinculá-los às suas agendas.
+              </p>
+
+              <form onSubmit={handleSalvarServico} className="flex flex-col gap-4">
+                <div>
+                  <label htmlFor="proc-categoria" className="block text-xs font-bold text-dark mb-1">
+                    Especialidade <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    id="proc-categoria"
+                    required
+                    value={servicoForm.categoria_id}
+                    onChange={e => setServicoForm(prev => ({ ...prev, categoria_id: e.target.value }))}
+                    className="w-full px-3.5 py-2 border border-gray/15 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all bg-light-gray/50"
+                  >
+                    <option value="">Selecione uma especialidade...</option>
+                    {categorias.map(cat => (
+                      <option key={cat.id} value={String(cat.id)}>{cat.nome}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="proc-nome" className="block text-xs font-bold text-dark mb-1">
+                    Nome do Procedimento <span className="text-red-500">*</span>
+                  </label>
+                  <input
+                    id="proc-nome"
+                    type="text"
+                    required
+                    maxLength={150}
+                    placeholder="Ex: Sessão de Acupuntura, Avaliação Fisioterapêutica..."
+                    value={servicoForm.nome}
+                    onChange={e => setServicoForm(prev => ({ ...prev, nome: e.target.value }))}
+                    className="w-full px-3.5 py-2 border border-gray/15 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition-all bg-light-gray/50"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="proc-duracao" className="block text-xs font-bold text-dark mb-1">
+                      Duração (min) <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      id="proc-duracao"
+                      type="number"
+                      min={5}
+                      max={1440}
+                      step={5}
+                      required
+                      value={servicoForm.duracao_minutos}
+                      onChange={e => setServicoForm(prev => ({ ...prev, duracao_minutos: e.target.value }))}
+                      className="w-full px-3 py-2 border border-gray/15 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary bg-light-gray/50"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="proc-preco" className="block text-xs font-bold text-dark mb-1">
+                      Preço Base (R$) <span className="text-red-500">*</span>
+                    </label>
+                    <input
+                      id="proc-preco"
+                      type="text"
+                      inputMode="decimal"
+                      required
+                      placeholder="200,00"
+                      value={servicoForm.preco}
+                      onChange={e => setServicoForm(prev => ({ ...prev, preco: e.target.value }))}
+                      className="w-full px-3 py-2 border border-gray/15 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary bg-light-gray/50"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="submit"
+                    disabled={submittingServico}
+                    className="flex-1 py-2.5 px-4 bg-primary hover:bg-primary-dark text-white font-bold text-xs rounded-xl active:scale-95 transition-all shadow-md shadow-primary/10 disabled:opacity-60 cursor-pointer"
+                  >
+                    {submittingServico ? 'Salvando...' : editandoServicoId ? 'Salvar Alterações' : 'Cadastrar Procedimento'}
+                  </button>
+                  {editandoServicoId && (
+                    <button
+                      type="button"
+                      disabled={submittingServico}
+                      onClick={limparFormularioServico}
+                      className="px-3.5 py-2.5 border border-gray/25 rounded-xl text-xs font-bold text-dark hover:bg-light-gray cursor-pointer disabled:opacity-50"
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div className="lg:col-span-2">
+            <div className="bg-white p-6 rounded-2xl shadow-premium border border-gray/5 h-full flex flex-col">
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-base font-bold text-dark flex items-center gap-2">
+                  <span className="h-2.5 w-2.5 rounded-full bg-primary" />
+                  Catálogo de Procedimentos ({servicosResumo.length})
+                </h3>
+              </div>
+
+              {loadingEspecialidades ? (
+                <div className="flex flex-col gap-3 animate-pulse">
+                  {Array.from({ length: 4 }).map((_, idx) => (
+                    <div key={idx} className="h-14 bg-light-gray rounded-xl" />
+                  ))}
+                </div>
+              ) : servicosResumo.length === 0 ? (
+                <div className="text-center py-12 text-gray border border-dashed border-gray/20 rounded-2xl">
+                  <p className="text-xs font-medium">Nenhum procedimento cadastrado ainda.</p>
+                </div>
+              ) : (
+                <div className="divide-y divide-gray/10 border border-gray/10 rounded-xl bg-light-gray/20 overflow-y-auto max-h-[550px]">
+                  {servicosResumo.map(srv => {
+                    const ativo = srv.ativo !== 0 && srv.ativo !== false;
+                    const nomeCat = srv.categoria_nome || categorias.find(c => c.id === srv.categoria_id)?.nome || 'Geral';
+                    return (
+                      <div key={srv.id} className="p-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-white transition-colors">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={`text-xs font-bold ${ativo ? 'text-dark' : 'text-gray line-through'}`}>
+                              {srv.nome}
+                            </span>
+                            <span className="text-[10px] font-semibold text-primary bg-primary/10 px-2 py-0.5 rounded-full">
+                              {nomeCat}
+                            </span>
+                            {!ativo && (
+                              <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full">
+                                Inativo
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-gray mt-0.5">
+                            Duração base: <strong>{srv.duracao_minutos} min</strong> · Preço base:{' '}
+                            <strong>R$ {Number(srv.preco || 0).toFixed(2).replace('.', ',')}</strong>
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditandoServicoId(srv.id);
+                              setServicoForm({
+                                categoria_id: String(srv.categoria_id),
+                                nome: srv.nome,
+                                duracao_minutos: String(srv.duracao_minutos || 60),
+                                preco: Number(srv.preco || 0).toFixed(2).replace('.', ','),
+                              });
+                            }}
+                            className="px-2.5 py-1 text-xs font-bold text-primary hover:bg-primary/10 rounded-lg transition-colors cursor-pointer"
+                          >
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            disabled={alterandoStatusServicoId === srv.id}
+                            onClick={() => void handleToggleStatusServico(srv)}
+                            className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                              ativo
+                                ? 'text-amber-700 hover:bg-amber-50'
+                                : 'text-emerald-700 hover:bg-emerald-50'
+                            }`}
+                          >
+                            {alterandoStatusServicoId === srv.id ? 'Atualizando...' : ativo ? 'Inativar' : 'Reativar'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })}

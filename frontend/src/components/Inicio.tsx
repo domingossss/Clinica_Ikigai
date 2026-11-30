@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiFetch } from '../api';
+import { apiFetch, lerJsonSeguro } from '../api';
 import { useClinicUpdates } from '../services/clinicUpdates';
 import { obterDataClinicaISO } from '../utils/formatacao';
 
@@ -32,8 +32,8 @@ export default function Inicio({ onAbrirAgenda }: { onAbrirAgenda?: () => void }
     async function carregar() {
       try {
         const res = await apiFetch('/api/agendamentos/dia?data=' + dia, { signal: controller.signal });
-        if (!res.ok) throw new Error();
-        const json = await res.json();
+        const json = await lerJsonSeguro<{ dados?: Atendimento[] }>(res);
+        if (!res.ok || !Array.isArray(json?.dados)) throw new Error();
         if (!controller.signal.aborted) {
           setAtendimentos(json.dados);
           setConsulta({ dia, estado: 'ok' });
@@ -60,12 +60,12 @@ export default function Inicio({ onAbrirAgenda }: { onAbrirAgenda?: () => void }
       <div className="bg-white rounded-2xl shadow-premium border border-gray/10 overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 sm:px-6 py-4 border-b border-gray/10 bg-light-gray/30">
           <div>
-            <h1 className="text-base font-bold text-dark flex items-center gap-2">
+            <h2 className="text-base font-bold text-dark flex items-center gap-2">
               <span className="p-1.5 bg-primary/10 rounded-lg text-primary text-xs font-bold">
                 Início
               </span>
               Resumo do dia
-            </h1>
+            </h2>
             <p className="text-xs text-gray mt-0.5 capitalize">
               {agora.toLocaleDateString('pt-BR', { timeZone: fuso, dateStyle: 'full' })}
             </p>
@@ -98,7 +98,7 @@ export default function Inicio({ onAbrirAgenda }: { onAbrirAgenda?: () => void }
             Carregando atendimentos…
           </p>
         ) : estado === 'erro' ? (
-          <p className="p-6 bg-red-50 text-xs text-red-800 flex items-center justify-between" role="alert">
+          <div className="p-6 bg-red-50 text-xs text-red-800 flex items-center justify-between" role="alert">
             <span className="font-semibold">Falha ao consultar a agenda.</span>
             <button
               type="button"
@@ -107,7 +107,7 @@ export default function Inicio({ onAbrirAgenda }: { onAbrirAgenda?: () => void }
             >
               Tentar novamente
             </button>
-          </p>
+          </div>
         ) : atendimentos.length === 0 ? (
           <p className="p-6 text-xs text-gray text-center">
             Nenhum atendimento programado para hoje.
@@ -122,7 +122,7 @@ export default function Inicio({ onAbrirAgenda }: { onAbrirAgenda?: () => void }
               <div className="rounded-xl border border-gray/15 bg-light-gray/30 p-4">
                 <dt className="text-xs font-semibold text-gray">Aguardando confirmação</dt>
                 <dd className="mt-1.5 text-2xl font-extrabold text-primary">
-                  {atendimentos.filter(a => a.status === 'Agendado').length}
+                  {atendimentos.filter(a => a.status === 'Agendado' || a.status === 'Reagendado').length}
                 </dd>
               </div>
             </dl>

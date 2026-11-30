@@ -1,29 +1,33 @@
-import mysql, { type PoolConnection } from 'mysql2/promise';
+import mysql, { type PoolConnection, type PoolOptions } from 'mysql2/promise';
 import { registrarErro } from '../middleware/security.js';
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { isHostLoopback, isModoProducao } from './ambiente.js';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
-dotenv.config();
+const dbHost = (process.env.DB_HOST || '127.0.0.1').trim();
+const dbUser = (process.env.DB_USER || 'root').trim();
+const dbPass = process.env.DB_PASS || process.env.DB_PASSWORD || '';
 
-if (
-  process.env.NODE_ENV === 'production' &&
-  (!process.env.DB_USER?.trim() ||
-    process.env.DB_USER.trim().toLowerCase() === 'root' ||
-    !(process.env.DB_PASS || process.env.DB_PASSWORD))
-) {
-  throw new Error('Em produção, configure explicitamente DB_USER e DB_PASS com uma conta dedicada (nunca root).');
+const exigirTlsMySql =
+  process.env.DB_SSL === 'true' ||
+  (isModoProducao() && !isHostLoopback(dbHost) && process.env.DB_SSL !== 'false');
+
+export function validarConfiguracaoBancoProducao(): void {
+  if (!isModoProducao()) return;
+  if (!dbUser || dbUser.toLowerCase() === 'root' || !dbPass) {
+    throw new Error('Em produção, configure explicitamente DB_USER e DB_PASS com uma conta dedicada (nunca root).');
+  }
+  if (!isHostLoopback(dbHost) && !exigirTlsMySql && process.env.DB_SSL_ALLOW_INSECURE !== 'true') {
+    throw new Error('Em produção com banco remoto, TLS (DB_SSL=true) é obrigatório.');
+  }
 }
 
+validarConfiguracaoBancoProducao();
+
 // Criar o pool de conexões com o MySQL
-const pool = mysql.createPool({
-  host: process.env.DB_HOST || '127.0.0.1',
-  port: parseInt(process.env.DB_PORT || '3306'),
-  user: process.env.DB_USER || 'root',
-  password: process.env.DB_PASS || process.env.DB_PASSWORD || '',
+const opcoesPool: PoolOptions = {
+  host: dbHost,
+  port: parseInt(process.env.DB_PORT || '3306', 10),
+  user: dbUser,
+  password: dbPass,
   database: process.env.DB_NAME || 'clinica_ikigai_db',
   charset: 'utf8mb4',
   waitForConnections: true,
@@ -32,8 +36,17 @@ const pool = mysql.createPool({
   idleTimeout: 60000, // conexões ociosas expiram após 60 segundos
   queueLimit: 100,
   enableKeepAlive: true,
-  keepAliveInitialDelay: 0
-});
+  keepAliveInitialDelay: 0,
+  ...(exigirTlsMySql
+    ? {
+        ssl: {
+          rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED !== 'false',
+        },
+      }
+    : {}),
+};
+
+const pool = mysql.createPool(opcoesPool);
 
 // Helper de teste rápido para validar a conexão no boot
 export async function testarConexao(): Promise<boolean> {

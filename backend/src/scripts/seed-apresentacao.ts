@@ -167,6 +167,10 @@ function pick<T>(arr: T[]): T {
 }
 
 async function main(): Promise<void> {
+  const ambiente = (process.env.NODE_ENV || '').trim().toLowerCase();
+  if (ambiente !== 'development' && ambiente !== 'test') {
+    throw new Error('Segurança: seed-apresentacao só pode ser executado explicitamente com NODE_ENV=development ou NODE_ENV=test.');
+  }
   const conn = await mysql.createConnection({
     host: process.env.DB_HOST || '127.0.0.1',
     port: Number(process.env.DB_PORT || 3306),

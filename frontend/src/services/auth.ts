@@ -1,18 +1,29 @@
 import { apiFetch, lerJsonSeguro } from '../api';
 
 export type PerfilUsuario = 'ADMIN' | 'RECEPCAO' | 'PROFISSIONAL';
+export type TipoTokenAcao = 'ATIVACAO_CONTA' | 'REDEFINICAO_SENHA' | 'CONFIRMACAO_EMAIL';
 
 export interface UsuarioSessao {
   id: number;
   nome: string;
   login?: string | null;
   email: string;
+  email_verificado?: boolean;
   perfil: PerfilUsuario;
   primeiro_acesso?: boolean;
   precisa_trocar_senha?: boolean;
   profissional_id?: number | null;
   profissional_nome?: string | null;
   profissional_especialidade?: string | null;
+}
+
+export interface DadosTokenAcao {
+  valido: true;
+  tipo: TipoTokenAcao;
+  nome: string;
+  login?: string | null;
+  email_mascarado: string;
+  expira_em: string;
 }
 
 export function gerarLoginPreview(nome: string): string {
@@ -69,6 +80,87 @@ export async function trocarSenhaPrimeiroAcesso(novaSenha: string, confirmarSenh
   if (!res.ok || !json?.sucesso) {
     throw new Error(json?.erro || 'Não foi possível alterar a senha. Tente novamente.');
   }
+}
+
+export async function validarTokenAcao(token: string): Promise<DadosTokenAcao> {
+  const res = await apiFetch('/api/auth/token/validar', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ token }),
+  });
+  const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: DadosTokenAcao }>(res);
+  if (!res.ok || !json?.sucesso || !json.dados) {
+    throw new Error(json?.erro || 'Este link é inválido ou expirou.');
+  }
+  return json.dados;
+}
+
+export async function ativarContaPorToken(
+  token: string,
+  novaSenha: string,
+  confirmarSenha: string
+): Promise<UsuarioSessao> {
+  const res = await apiFetch('/api/auth/ativar-conta', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ token, nova_senha: novaSenha, confirmar_senha: confirmarSenha }),
+  });
+  const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: { usuario?: UsuarioSessao } }>(res);
+  if (!res.ok || !json?.sucesso || !json.dados?.usuario) {
+    throw new Error(json?.erro || 'Não foi possível ativar sua conta.');
+  }
+  return json.dados.usuario;
+}
+
+export async function confirmarNovoEmailPorToken(token: string): Promise<string> {
+  const res = await apiFetch('/api/auth/confirmar-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ token }),
+  });
+  const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; mensagem?: string }>(res);
+  if (!res.ok || !json?.sucesso) {
+    throw new Error(json?.erro || 'Não foi possível confirmar seu novo e-mail.');
+  }
+  return json.mensagem || 'E-mail confirmado com sucesso!';
+}
+
+export async function redefinirSenhaPorToken(
+  token: string,
+  novaSenha: string,
+  confirmarSenha: string
+): Promise<string> {
+  const res = await apiFetch('/api/auth/redefinir-senha', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ token, nova_senha: novaSenha, confirmar_senha: confirmarSenha }),
+  });
+  const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; mensagem?: string }>(res);
+  if (!res.ok || !json?.sucesso) {
+    throw new Error(json?.erro || 'Não foi possível redefinir sua senha.');
+  }
+  return json.mensagem || 'Senha redefinida com sucesso!';
+}
+
+export async function solicitarRedefinicaoSenha(email: string): Promise<string> {
+  const res = await apiFetch('/api/auth/esqueci-senha', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ email: email.trim() }),
+  });
+  const json = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; mensagem?: string }>(res);
+  if (!res.ok || !json?.sucesso) {
+    throw new Error(json?.erro || 'Não foi possível processar sua solicitação.');
+  }
+  return (
+    json.mensagem ||
+    'Se o e-mail estiver cadastrado e ativo, enviaremos em instantes as instruções para redefinir sua senha.'
+  );
 }
 
 export async function encerrarSessao(): Promise<void> {

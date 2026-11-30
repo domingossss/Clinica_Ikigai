@@ -222,9 +222,9 @@ function FormularioAgendamento({
     async function consultar() {
       try {
         const res = await apiFetch('/api/disponibilidade?' + parametros, { signal: controller.signal, cache: 'no-store' });
-        const resultado = await res.json();
-        if (!res.ok || !resultado.sucesso || !Array.isArray(resultado.dados)) throw new Error(resultado.erro || 'Não foi possível consultar os horários.');
-        const slots: { horario: string; disponivel: boolean }[] = resultado.dados;
+        const resultado = await lerJsonSeguro<{ sucesso?: boolean; erro?: string; dados?: { horario: string; disponivel: boolean }[] }>(res);
+        if (!res.ok || !resultado?.sucesso || !Array.isArray(resultado.dados)) throw new Error(resultado?.erro || 'Não foi possível consultar os horários.');
+        const slots = resultado.dados;
         if (!controller.signal.aborted) setConsultaHorarios({ chave: chaveHorarios, livres: slots.filter(s => s.disponivel).map(s => s.horario) });
       } catch (erro) {
         if (!controller.signal.aborted) setConsultaHorarios({ chave: chaveHorarios, livres: [], erro: erro instanceof Error ? erro.message : 'Falha ao consultar horários.' });
@@ -239,8 +239,8 @@ function FormularioAgendamento({
     const controller = new AbortController();
     apiFetch('/api/servicos/' + servicoId + '/profissionais', {signal:controller.signal})
       .then(async res => {
-        const json = await res.json();
-        if (!res.ok || !json.sucesso || !Array.isArray(json.dados)) throw new Error('Falha ao consultar profissionais.');
+        const json = await lerJsonSeguro<{ sucesso?: boolean; dados?: ProfissionalItem[] }>(res);
+        if (!res.ok || !json?.sucesso || !Array.isArray(json.dados)) throw new Error('Falha ao consultar profissionais.');
         if (!controller.signal.aborted) setElegibilidade({servicoId, profissionais:json.dados});
       })
       .catch(() => {
@@ -256,8 +256,8 @@ function FormularioAgendamento({
     const controller = new AbortController();
     apiFetch('/api/pacientes/' + encodeURIComponent(initialPacienteId), {signal:controller.signal})
       .then(async res => {
-        const json = await res.json();
-        if (!res.ok || !json.sucesso) throw new Error('Não foi possível consultar o paciente.');
+        const json = await lerJsonSeguro<{ sucesso?: boolean; dados?: PacienteItem }>(res);
+        if (!res.ok || !json?.sucesso || !json.dados) throw new Error('Não foi possível consultar o paciente.');
         if (!controller.signal.aborted) setSelectedPaciente({...json.dados, nome:json.dados.nome_completo || json.dados.nome});
       }).catch(() => { if (!controller.signal.aborted) setErrorMessage('Não foi possível consultar o paciente.'); });
     return () => controller.abort();
@@ -461,7 +461,31 @@ function FormularioAgendamento({
   };
 
   const tituloDialogo = useId();
+  const buscaPacienteRef = useRef<HTMLDivElement>(null);
   const dialogo = useDialogAcessivel(isOpen, onClose, submitting || salvandoPaciente);
+
+  useEffect(() => {
+    if (!mostrarDropdownBusca) return;
+    const aoTeclar = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMostrarDropdownBusca(false);
+      }
+    };
+    const aoClicarFora = (e: MouseEvent) => {
+      if (buscaPacienteRef.current && e.target instanceof Node && buscaPacienteRef.current.contains(e.target)) {
+        return;
+      }
+      setMostrarDropdownBusca(false);
+    };
+    document.addEventListener('keydown', aoTeclar, true);
+    document.addEventListener('mousedown', aoClicarFora);
+    return () => {
+      document.removeEventListener('keydown', aoTeclar, true);
+      document.removeEventListener('mousedown', aoClicarFora);
+    };
+  }, [mostrarDropdownBusca]);
+
   if (!isOpen) return null;
 
   return (
@@ -483,12 +507,14 @@ function FormularioAgendamento({
             </div>
           </div>
           <button
+            type="button"
+            aria-label="Fechar modal de agendamento"
             onClick={onClose}
             disabled={submitting || salvandoPaciente}
-            className="p-1.5 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
+            className="p-1.5 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer disabled:opacity-40"
             title="Fechar"
           >
-            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
           </button>
@@ -498,7 +524,7 @@ function FormularioAgendamento({
         <div className="p-6 overflow-y-auto space-y-5">
           {/* Alerta de Erro */}
           {(errorMessage || avisoServico) && (
-            <div className="p-3 bg-red-50 border-l-4 border-red-500 rounded-lg text-xs text-red-700 font-semibold flex items-start gap-2">
+            <div role="alert" className="p-3 bg-red-50 border-l-4 border-red-500 rounded-lg text-xs text-red-700 font-semibold flex items-start gap-2">
               <svg className="w-4 h-4 text-red-500 shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
               </svg>
@@ -582,7 +608,7 @@ function FormularioAgendamento({
               </div>
             ) : modoPaciente === 'busca' ? (
               /* MODO BUSCA COM AUTOCOMPLETE */
-              <div className="relative">
+              <div ref={buscaPacienteRef} className="relative">
                 <div className="relative">
                   <input
                     type="text"
@@ -759,7 +785,7 @@ function FormularioAgendamento({
                 </option>
                 {servicos.map(s => (
                   <option key={s.id} value={s.id}>
-                    {s.nome} ({s.duracao_minutos} min) {s.preco ? `- R$ ${Number(s.preco).toFixed(2)}` : ''}
+                    {s.nome} ({s.duracao_minutos} min) {s.preco ? `- R$ ${Number(s.preco).toFixed(2).replace('.', ',')}` : ''}
                   </option>
                 ))}
               </select>

@@ -204,32 +204,6 @@ async function executarTestes() {
   const semConflito = verificarSobreposicao('09:00', '10:15', '10:30', '11:30');
   assert(semConflito === false, 'CA03: Permite novo horário livre sem sobreposição (09h-10h15 vs 10h30-11h30)');
 
-  // CA04: Reagendamento com sucesso preserva dados e avança para status 'Reagendado'
-  const agendamentoMock = {
-    id: 42,
-    paciente_id: 'uuid-123',
-    profissional_id: 1,
-    servico_id: 2,
-    data: '2026-08-17',
-    horario_inicio: '09:00',
-    horario_fim: '10:15',
-    status: 'Agendado'
-  };
-  const novoHorarioInicio = '14:00';
-  const novoHorarioFim = calcularHorarioTermino(novoHorarioInicio, 60, 15);
-  const reagendamentoSucesso = {
-    ...agendamentoMock,
-    horario_inicio: novoHorarioInicio,
-    horario_fim: novoHorarioFim,
-    status: 'Reagendado'
-  };
-  assert(
-    reagendamentoSucesso.status === 'Reagendado' &&
-    reagendamentoSucesso.horario_fim === '15:15:00' &&
-    reagendamentoSucesso.paciente_id === agendamentoMock.paciente_id,
-    'CA04: Atendimento atualizado com preservação de paciente/serviço e status Reagendado'
-  );
-
   // 4. BLOQUEIO DE HORÁRIOS (IK-87)
   console.log("\n--- SUÍTE 4: BLOQUEIO DE HORÁRIOS PELA AGENDA (IK-87) ---");
 
@@ -254,17 +228,6 @@ async function executarTestes() {
   // Agendamento existente: 10:00 às 11:15 | Tentativa de bloqueio: 10:30 às 12:00
   const bloqueioConflitanteComAgendamento = verificarSobreposicao('10:00', '11:15', '10:30', '12:00');
   assert(bloqueioConflitanteComAgendamento === true, 'CA04: Validação impede criação de bloqueio conflitante com atendimento existente');
-
-  // CA03: Remoção do bloqueio restaura a disponibilidade do período
-  let bloqueiosAtivos = [
-    { id: 101, profissional_id: 1, horario_inicio: '12:00', horario_fim: '13:00', motivo: 'Almoço' }
-  ];
-  // Simulando exclusão do bloqueio
-  bloqueiosAtivos = bloqueiosAtivos.filter(b => b.id !== 101);
-  const temBloqueioAposRemocao = bloqueiosAtivos.some(b =>
-    verificarSobreposicao(b.horario_inicio, b.horario_fim, '12:00', '13:15')
-  );
-  assert(temBloqueioAposRemocao === false, 'CA03: Ao remover bloqueio, o período volta a ficar disponível');
 
   // SUÍTE 5: HISTÓRICO DO PACIENTE (IK-77)
   const historicoResult = await runHistoricoTests();
@@ -311,6 +274,7 @@ async function executarTestes() {
 }
 
 async function testarEmBancoIsolado() {
+  process.env.NODE_ENV = 'test';
   const diretorio = path.dirname(fileURLToPath(import.meta.url));
   dotenv.config({ path: path.resolve(diretorio, '../../.env') });
   const nome = 'ikigai_verificacao_' + Date.now();

@@ -1,6 +1,9 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { trocarSenhaPrimeiroAcesso, type UsuarioSessao } from '../services/auth';
+import { avaliarSenhaForte } from '../utils/validacaoSenha';
 import CampoSenha from './CampoSenha';
+import ChecklistSenha from './ChecklistSenha';
+import ModalRequisitos, { type DadosModalRequisitos } from './ModalRequisitos';
 
 interface Props {
   usuario: UsuarioSessao;
@@ -13,27 +16,40 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
   const [confirmarSenha, setConfirmarSenha] = useState('');
   const [salvando, setSalvando] = useState(false);
   const [erro, setErro] = useState<string | null>(null);
+  const [modalRequisitos, setModalRequisitos] = useState<DadosModalRequisitos | null>(null);
   const envioRef = useRef(false);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (salvando || envioRef.current) return;
     setErro(null);
-    if (!novaSenha.trim() || novaSenha.length < 8) {
-      setErro('A nova senha deve ter pelo menos 8 caracteres.');
+
+    const avaliacao = avaliarSenhaForte(novaSenha, confirmarSenha);
+    if (!avaliacao.valido) {
+      setErro('Ajuste os requisitos pendentes da senha antes de continuar.');
+      setModalRequisitos({
+        titulo: 'Requisitos de senha não atendidos',
+        subtitulo: 'Para sua segurança, a nova senha precisa cumprir todas as exigências abaixo:',
+        itens: avaliacao.requisitos.map(r => ({ texto: r.texto, atendido: r.atendido })),
+        dica: 'Use uma combinação com maiúscula, minúscula, número e símbolo (ex.: Ikigai@2026).',
+      });
       return;
     }
-    if (novaSenha !== confirmarSenha) {
-      setErro('A confirmação da senha não confere.');
-      return;
-    }
+
     envioRef.current = true;
     setSalvando(true);
     try {
       await trocarSenhaPrimeiroAcesso(novaSenha, confirmarSenha);
       onSenhaAlterada();
     } catch (err) {
-      setErro(err instanceof Error ? err.message : 'Erro ao definir nova senha.');
+      const mensagem = err instanceof Error ? err.message : 'Erro ao definir nova senha.';
+      setErro(mensagem);
+      setModalRequisitos({
+        titulo: 'Não foi possível salvar a senha',
+        subtitulo: mensagem,
+        itens: avaliacao.requisitos.map(r => ({ texto: r.texto, atendido: r.atendido })),
+        dica: 'Escolha uma senha diferente da senha atual.',
+      });
     } finally {
       envioRef.current = false;
       setSalvando(false);
@@ -43,6 +59,7 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
   return (
     <main className="min-h-screen bg-light-gray flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-gray/15 overflow-hidden">
+        <div className="h-1 bg-secondary" />
         <div className="bg-primary text-white px-6 py-5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <img src="/logo.png" alt="Clínica Ikigai" className="w-10 h-10 shrink-0 rounded-xl object-cover bg-white/10" />
@@ -60,9 +77,9 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="p-6 space-y-4">
           <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-            Sua conta está utilizando uma <strong>senha temporária</strong>. Para sua segurança, escolha uma nova senha pessoal antes de acessar o sistema.
+            Sua conta precisa definir uma <strong>nova senha pessoal forte</strong> antes de utilizar o sistema.
           </div>
 
           {erro && (
@@ -73,7 +90,7 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
 
           <div>
             <label htmlFor="primeiro-acesso-nova" className="block text-xs font-bold text-dark mb-1.5">
-              Nova senha (mín. 8 caracteres)
+              Nova senha
             </label>
             <CampoSenha
               id="primeiro-acesso-nova"
@@ -83,7 +100,7 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
               autoComplete="new-password"
               value={novaSenha}
               onChange={e => setNovaSenha(e.target.value)}
-              placeholder="Digite sua nova senha"
+              placeholder="Ex.: Ikigai@2026"
               className="w-full px-3.5 py-2.5 rounded-xl border border-gray/25 text-sm text-dark focus:outline-none focus:ring-2 focus:ring-primary/40"
             />
           </div>
@@ -105,6 +122,8 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
             />
           </div>
 
+          <ChecklistSenha senha={novaSenha} confirmarSenha={confirmarSenha} />
+
           <button
             type="submit"
             disabled={salvando}
@@ -114,6 +133,8 @@ export default function TelaPrimeiroAcesso({ usuario, onSenhaAlterada, onLogout 
           </button>
         </form>
       </div>
+
+      <ModalRequisitos dados={modalRequisitos} onFechar={() => setModalRequisitos(null)} />
     </main>
   );
 }

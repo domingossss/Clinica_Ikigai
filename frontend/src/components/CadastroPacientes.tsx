@@ -71,6 +71,10 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
   // Estados de erro de validação (Visual)
   const [errors, setErrors] = useState<Record<string, string | boolean>>({});
   const [submitting, setSubmitting] = useState(false);
+  const envioRef = useRef(false);
+  const excluindoRef = useRef(false);
+  const enderecoContainerRef = useRef<HTMLDivElement>(null);
+  const toastTimersRef = useRef<number[]>([]);
 
   // Estados do Autocomplete de Endereço (ViaCEP)
   const [enderecoSuggestions, setEnderecoSuggestions] = useState<string[]>([]);
@@ -86,9 +90,18 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'info') => {
     const id = Math.random().toString(36).substring(2, 9);
     setToasts(prev => [...prev, { id, message, type }]);
-    setTimeout(() => {
+    const timer = window.setTimeout(() => {
       setToasts(prev => prev.filter(t => t.id !== id));
+      toastTimersRef.current = toastTimersRef.current.filter(t => t !== timer);
     }, 4500);
+    toastTimersRef.current.push(timer);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      toastTimersRef.current.forEach(t => window.clearTimeout(t));
+      toastTimersRef.current = [];
+    };
   }, []);
 
   // Carregar todos os pacientes do backend
@@ -185,29 +198,11 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
         if (cleanTerm.length === 8) {
           const res = await fetch(`https://viacep.com.br/ws/${cleanTerm}/json/`, {signal:controller.signal});
           if (!res.ok) throw new Error('Não foi possível consultar o endereço.');
-          const data = await res.json();
+          const data = await lerJsonSeguro<{ erro?: boolean; logradouro?: string; bairro?: string; localidade?: string; uf?: string; cep?: string }>(res);
           if (controller.signal.aborted) return;
-          if (!data.erro && data.logradouro) {
+          if (data && !data.erro && data.logradouro) {
             const suggest = `${data.logradouro}, ${data.bairro} - ${data.localidade}/${data.uf} (CEP: ${data.cep})`;
             setEnderecoSuggestions([suggest]);
-            setShowSuggestions(true);
-          } else {
-            setEnderecoSuggestions([]);
-            setShowSuggestions(false);
-          }
-        } 
-        else if (isNaN(Number(term.trim())) && term.trim().length >= 4) {
-          const res = await fetch(
-            `https://viacep.com.br/ws/SP/Sao Paulo/${encodeURIComponent(term)}/json/`, {signal:controller.signal}
-          );
-          if (!res.ok) throw new Error('Não foi possível consultar o endereço.');
-          const data = await res.json();
-          if (controller.signal.aborted) return;
-          if (Array.isArray(data) && data.length > 0) {
-            const list = data.slice(0, 5).map(
-              (item: { logradouro:string; bairro:string; localidade:string; uf:string; cep:string }) => `${item.logradouro}, ${item.bairro} - ${item.localidade}/${item.uf} (CEP: ${item.cep})`
-            );
-            setEnderecoSuggestions(list);
             setShowSuggestions(true);
           } else {
             setEnderecoSuggestions([]);
@@ -224,6 +219,26 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
     return () => { clearTimeout(delayDebounceFn); controller.abort(); };
   }, [form.endereco]);
 
+  // Fechar dropdown de endereço ao pressionar Escape ou clicar fora do campo
+  useEffect(() => {
+    if (!showSuggestions) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowSuggestions(false);
+    };
+    const onClickFora = (e: MouseEvent) => {
+      if (enderecoContainerRef.current && e.target instanceof Node && enderecoContainerRef.current.contains(e.target)) {
+        return;
+      }
+      setShowSuggestions(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onClickFora);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onClickFora);
+    };
+  }, [showSuggestions]);
+
   // Carregar dados no formulário para editar
   const handleEditClick = (p: Paciente) => {
     setEditingPacienteId(p.id);
@@ -238,6 +253,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
       observacoes: p.observacoes || ''
     });
     setErrors({});
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // Cancelar modo de edição
@@ -257,22 +273,24 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
 
   // Excluir paciente
   const handleDeleteClick = async (id: string, name: string) => {
-    const result = await Swal.fire({
-      title: 'Tem certeza?',
-      text: `Deseja realmente excluir o(a) paciente ${name}? Pacientes com agendamentos ou histórico não podem ser excluídos.`,
-      icon: 'warning',
-      showCancelButton: true,
-      confirmButtonColor: '#1e3a8a',
-      cancelButtonColor: '#ef4444',
-      confirmButtonText: 'Sim, excluir!',
-      cancelButtonText: 'Cancelar'
-    });
-
-    if (!result.isConfirmed) {
-      return;
-    }
-
+    if (excluindoRef.current) return;
+    excluindoRef.current = true;
     try {
+      const result = await Swal.fire({
+        title: 'Tem certeza?',
+        text: `Deseja realmente excluir o(a) paciente ${name}? Pacientes com agendamentos ou histórico não podem ser excluídos.`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#1e3a8a',
+        cancelButtonColor: '#ef4444',
+        confirmButtonText: 'Sim, excluir!',
+        cancelButtonText: 'Cancelar'
+      });
+
+      if (!result.isConfirmed) {
+        return;
+      }
+
       const res = await apiFetch(`/api/pacientes/${id}`, {
         method: 'DELETE'
       });
@@ -295,12 +313,15 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
     } catch (err) {
       console.error(err);
       Swal.fire({ titleText: 'Erro!', text: 'Erro de rede ao conectar com o servidor.', icon: 'error' });
+    } finally {
+      excluindoRef.current = false;
     }
   };
 
   // Tratar submissão de cadastro ou edição
   const handleCadastrarPaciente = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (envioRef.current) return;
     setErrors({});
 
     if (isProfissional && !editingPacienteId) {
@@ -336,6 +357,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
       }
     }
 
+    envioRef.current = true;
     setSubmitting(true);
     try {
       const isEditing = !!editingPacienteId;
@@ -355,9 +377,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
           versao: editingVersion,
         })
       });
-      const data = await res.json();
+      const data = await lerJsonSeguro<{ sucesso?: boolean; erro?: string }>(res);
 
-      if (data.sucesso) {
+      if (res.ok && data?.sucesso) {
         showToast(
           isProfissional
             ? 'Evolução clínica do paciente registrada com sucesso!'
@@ -376,8 +398,8 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
         setEditingPacienteId(null);
         carregarPacientes();
       } else {
-        showToast(data.erro || 'Falha ao salvar dados do paciente.', 'error');
-        if (data.erro && data.erro.includes('CPF')) {
+        showToast(data?.erro || 'Falha ao salvar dados do paciente.', 'error');
+        if (data?.erro && data.erro.includes('CPF')) {
           setErrors(prev => ({ ...prev, cpf: 'CPF já cadastrado.' }));
         }
       }
@@ -385,6 +407,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
       console.error(err);
       showToast('Erro de rede ao salvar paciente.', 'error');
     } finally {
+      envioRef.current = false;
       setSubmitting(false);
     }
   };
@@ -394,13 +417,31 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
 
   return (
     <div className="min-h-screen bg-light-gray text-dark font-sans p-6">
-      <div className="flex gap-4 items-center mb-4">
-        <button disabled={pagina <= 1} onClick={() => setPagina(p => p - 1)}>Anterior</button>
-        <span>Página {pagina} · {totalPacientes} pacientes</span>
-        <button disabled={pagina * 50 >= totalPacientes} onClick={() => setPagina(p => p + 1)}>Próxima</button>
+      <div className="max-w-7xl mx-auto flex flex-wrap gap-3 items-center justify-between mb-4 bg-white px-4 py-2.5 rounded-2xl border border-gray/10 shadow-xs">
+        <span className="text-xs font-semibold text-gray">
+          Página <strong className="text-dark">{pagina}</strong> · <strong className="text-dark">{totalPacientes}</strong> pacientes
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={pagina <= 1}
+            onClick={() => setPagina(p => Math.max(1, p - 1))}
+            className="px-3 py-1.5 rounded-xl border border-gray/25 bg-white hover:bg-light-gray text-xs font-bold text-dark transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Anterior
+          </button>
+          <button
+            type="button"
+            disabled={pagina * 50 >= totalPacientes}
+            onClick={() => setPagina(p => p + 1)}
+            className="px-3 py-1.5 rounded-xl border border-gray/25 bg-white hover:bg-light-gray text-xs font-bold text-dark transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Próxima
+          </button>
+        </div>
       </div>
       {/* Toast Notifications */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-3 max-w-sm w-full">
+      <div role="region" aria-label="Notificações de pacientes" aria-live="polite" className="fixed top-20 right-5 z-50 flex flex-col gap-3 max-w-sm w-full pointer-events-none">
         {toasts.map(toast => (
           <div
             key={toast.id}
@@ -478,8 +519,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
 
                     {/* CPF com Máscara */}
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">CPF (apenas números)</label>
+                      <label htmlFor="paciente-cpf" className="block text-xs font-bold text-dark mb-1">CPF (apenas números)</label>
                       <input
+                        id="paciente-cpf"
                         type="text"
                         maxLength={14}
                         placeholder="000.000.000-00"
@@ -490,7 +532,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                         }`}
                       />
                       {errors.cpf && (
-                        <span className="text-[10px] text-red-500 font-bold mt-1 block">
+                        <span role="alert" className="text-[10px] text-red-500 font-bold mt-1 block">
                           {errors.cpf}
                         </span>
                       )}
@@ -498,8 +540,9 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
 
                     {/* Telefone com Máscara */}
                     <div>
-                      <label className="block text-xs font-bold text-dark mb-1">Telefone / WhatsApp</label>
+                      <label htmlFor="paciente-telefone" className="block text-xs font-bold text-dark mb-1">Telefone / WhatsApp</label>
                       <input
+                        id="paciente-telefone"
                         type="text"
                         placeholder="(00) 00000-0000"
                         value={form.telefone}
@@ -509,21 +552,22 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
                         }`}
                       />
                       {errors.telefone && (
-                        <span className="text-[10px] text-red-500 font-bold mt-1 block">
+                        <span role="alert" className="text-[10px] text-red-500 font-bold mt-1 block">
                           {errors.telefone}
                         </span>
                       )}
                     </div>
 
                     {/* Endereço com Autocomplete ViaCEP */}
-                    <div className="relative">
-                      <label className="block text-xs font-bold text-dark mb-1">
+                    <div ref={enderecoContainerRef} className="relative">
+                      <label htmlFor="paciente-endereco" className="block text-xs font-bold text-dark mb-1">
                         Endereço Completo (Ou digite o CEP)
                       </label>
                       <div className="relative">
                         <input
+                          id="paciente-endereco"
                           type="text"
-                          placeholder="Ex: Av. Paulista ou 01311-200"
+                          placeholder="Digite o endereço completo ou um CEP de 8 dígitos (ex: 01311-200)"
                           value={form.endereco}
                           onChange={e => handleInputChange('endereco', e.target.value)}
                           onFocus={() => {
@@ -785,6 +829,7 @@ export default function CadastroPacientes({ onNovoAgendamento, usuarioLogado }: 
           onClose={() => setProntuarioPaciente(null)}
           pacienteId={prontuarioPaciente.id}
           pacienteNome={prontuarioPaciente.nome_completo}
+          usuarioId={usuarioLogado?.id}
           onSaved={() => void carregarPacientes(true)}
         />
       )}

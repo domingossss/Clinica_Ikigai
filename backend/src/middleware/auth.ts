@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import type { Request, Response, NextFunction } from 'express';
 import type { RowDataPacket } from 'mysql2';
 import pool from '../config/database.js';
+import { registrarErro } from './security.js';
 
 const scrypt = promisify(crypto.scrypt);
 
@@ -13,6 +14,7 @@ export interface UsuarioAutenticado {
   nome: string;
   login?: string | null;
   email: string;
+  email_verificado?: boolean;
   perfil: PerfilUsuario;
   primeiro_acesso?: boolean;
   profissional_id?: number | null;
@@ -21,6 +23,7 @@ export interface UsuarioAutenticado {
 }
 
 declare global {
+  // eslint-disable-next-line @typescript-eslint/no-namespace -- Express Request augmentation padrão
   namespace Express {
     interface Request {
       usuario?: UsuarioAutenticado;
@@ -66,18 +69,20 @@ export async function consultarSessao(req: Request): Promise<UsuarioAutenticado 
   const token = extrairToken(req);
   if (!token) return null;
   const [rows] = await pool.query<(RowDataPacket & UsuarioAutenticado)[]>(
-    `SELECT u.id_usuario AS id, u.nome, u.login, u.email, u.perfil,
+    `SELECT u.id_usuario AS id, u.nome, u.login, u.email, u.email_verificado, u.perfil,
        u.precisa_trocar_senha, u.id_profissional AS profissional_id,
        p.nome AS profissional_nome, p.especialidade_principal AS profissional_especialidade
      FROM sessao_usuario s JOIN usuario u ON u.id_usuario = s.id_usuario
      LEFT JOIN profissional p ON p.id_profissional = u.id_profissional
      WHERE s.identificador = ? AND s.expira_em > UTC_TIMESTAMP() AND u.ativo = 1
+       AND u.email_verificado = 1
        AND (u.perfil <> 'PROFISSIONAL' OR p.ativo = 1)`,
     [identificarSessao(token)]
   );
   if (!rows[0]) return null;
   return {
     ...rows[0],
+    email_verificado: Boolean(rows[0].email_verificado),
     primeiro_acesso: Boolean(rows[0].precisa_trocar_senha),
   };
 }
@@ -91,7 +96,8 @@ export async function exigirAutenticacao(req: Request, res: Response, next: Next
     }
     req.usuario = usuario;
     next();
-  } catch {
+  } catch (erro) {
+    registrarErro('[Auth] Falha ao consultar sessão de autenticação:', erro);
     res.status(503).json({ sucesso: false, erro: 'Serviço de autenticação indisponível.' });
   }
 }

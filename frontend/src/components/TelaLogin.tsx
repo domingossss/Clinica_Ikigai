@@ -4,9 +4,12 @@ import CampoSenha from './CampoSenha';
 
 interface TelaLoginProps {
   onLoginSuccess: (usuario: UsuarioSessao) => void;
+  onEsqueciSenha?: () => void;
+  avisoSucesso?: string | null;
+  avisoAlerta?: string | null;
 }
 
-export default function TelaLogin({ onLoginSuccess }: TelaLoginProps) {
+export default function TelaLogin({ onLoginSuccess, onEsqueciSenha, avisoSucesso, avisoAlerta }: TelaLoginProps) {
   const [email, setEmail] = useState('');
   const [senha, setSenha] = useState('');
   const [carregando, setCarregando] = useState(false);
@@ -38,6 +41,7 @@ export default function TelaLogin({ onLoginSuccess }: TelaLoginProps) {
   return (
     <main className="min-h-screen bg-light-gray flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-gray/15 overflow-hidden">
+        <div className="h-1 bg-secondary" />
         <div className="bg-dark text-white px-6 py-5 flex items-center gap-3">
           <img src="/logo.png" alt="Clínica Ikigai" className="w-10 h-10 rounded-xl object-cover bg-white/10" />
           <div>
@@ -46,7 +50,19 @@ export default function TelaLogin({ onLoginSuccess }: TelaLoginProps) {
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
+        <form onSubmit={handleSubmit} noValidate className="p-6 space-y-4">
+          {avisoSucesso && !erro && (
+            <div role="status" className="bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs rounded-xl px-4 py-3 font-medium">
+              {avisoSucesso}
+            </div>
+          )}
+
+          {avisoAlerta && !erro && (
+            <div role="alert" className="bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl px-4 py-3 font-medium">
+              {avisoAlerta}
+            </div>
+          )}
+
           {erro && (
             <div role="alert" className="bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl px-4 py-3 font-medium">
               {erro}
@@ -55,7 +71,7 @@ export default function TelaLogin({ onLoginSuccess }: TelaLoginProps) {
 
           <div>
             <label htmlFor="login-email" className="block text-xs font-bold text-dark mb-1.5">
-              Usuário
+              Usuário ou e-mail
             </label>
             <input
               id="login-email"
@@ -70,9 +86,20 @@ export default function TelaLogin({ onLoginSuccess }: TelaLoginProps) {
           </div>
 
           <div>
-            <label htmlFor="login-senha" className="block text-xs font-bold text-dark mb-1.5">
-              Senha
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label htmlFor="login-senha" className="block text-xs font-bold text-dark">
+                Senha
+              </label>
+              {onEsqueciSenha && (
+                <button
+                  type="button"
+                  onClick={onEsqueciSenha}
+                  className="text-xs font-semibold text-primary hover:text-primary-dark hover:underline cursor-pointer"
+                >
+                  Esqueci minha senha
+                </button>
+              )}
+            </div>
             <CampoSenha
               id="login-senha"
               required
